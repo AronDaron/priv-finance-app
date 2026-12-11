@@ -40,6 +40,15 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 120_000
 /** Bezpiecznik przeciw zawieszeniu procesu. Generowanie na dużym modelu może trwać godzinę. */
 const HARD_TIMEOUT_MS = 4 * 60 * 60 * 1000
 
+/**
+ * Role, które przy włączonym wyszukiwaniu mogą wychodzić do internetu (Unsloth Studio, narzędzie
+ * web_search). Czat i Doradca odpowiadają na pytania „co teraz kupić / co się dzieje ze spółką",
+ * gdzie świeże newsy realnie zmieniają odpowiedź. Raporty spółek i portfela celowo NIE — analiza
+ * portfela generuje raport dla każdej spółki po kolei i z wyszukiwaniem trwałaby wielokrotnie dłużej.
+ * Lustro: src/lib/types.ts WEB_SEARCH_ROLES.
+ */
+export const WEB_SEARCH_ROLES: AIRole[] = ['chat', 'advisor']
+
 export interface AIConfig {
   provider: AIProvider
   baseUrl: string
@@ -48,6 +57,13 @@ export interface AIConfig {
   maxTokens: Record<AIRole, number>
   idleTimeoutMs: number
   hardTimeoutMs: number
+  /** Wyszukiwanie w internecie po stronie serwera (rozszerzenie Unsloth Studio) — tylko provider 'local' */
+  webSearch: boolean
+}
+
+/** Czy dane wywołanie ma dostać narzędzie web_search. */
+export function isWebSearchActive(cfg: AIConfig, role: AIRole): boolean {
+  return cfg.provider === 'local' && cfg.webSearch && WEB_SEARCH_ROLES.includes(role)
 }
 
 export interface StreamProgress {
@@ -55,8 +71,17 @@ export interface StreamProgress {
   reasoningTokens: number
   tokensPerSec: number | null
   elapsedMs: number
-  /** 'reasoning' = model myśli (pusty content), 'writing' = leci właściwa odpowiedź */
-  phase: 'waiting' | 'reasoning' | 'writing'
+  /**
+   * 'prefill' = serwer wczytuje prompt, 'reasoning' = model myśli (pusty content),
+   * 'searching' = trwa wyszukiwanie / czytanie strony, 'writing' = leci właściwa odpowiedź
+   */
+  phase: 'waiting' | 'prefill' | 'reasoning' | 'searching' | 'writing'
+  /** Bieżąca czynność narzędzia, np. „Searching: Orlen dywidenda" albo „Reading: bankier.pl" */
+  toolStatus: string | null
+  /** Liczba wykonanych wywołań web_search (wyszukiwania + czytanie stron) */
+  searchCount: number
+  /** Postęp wczytywania promptu 0–100 (tylko Unsloth Studio, zdarzenia X-Unsloth-Events) */
+  prefillPercent: number | null
 }
 
 export interface RemoteModel {
@@ -111,6 +136,7 @@ export function buildAIConfig(settings: Record<string, string>): AIConfig {
       maxTokens: { ...DEFAULT_OPENROUTER_MAX_TOKENS },
       idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
       hardTimeoutMs: HARD_TIMEOUT_MS,
+      webSearch: false,
     }
   }
 
@@ -135,6 +161,7 @@ export function buildAIConfig(settings: Record<string, string>): AIConfig {
     },
     idleTimeoutMs: num(settings.local_ai_idle_timeout_s, DEFAULT_IDLE_TIMEOUT_MS / 1000) * 1000,
     hardTimeoutMs: HARD_TIMEOUT_MS,
+    webSearch: settings.local_ai_web_search === '1',
   }
 }
 
@@ -161,12 +188,19 @@ const DISCLAIMER_CHAT =
   'inwestycyjnej ani rekomendacji w rozumieniu przepisów prawa. Decyzje inwestycyjne podejmuj na własną ' +
   'odpowiedzialność — w razie wątpliwości skonsultuj się z licencjonowanym doradcą finansowym.*'
 
+/** Ile znaków od końca odpowiedzi szukamy noty (pełna nota ma ~420 znaków). */
+const DISCLAIMER_TAIL_CHARS = 700
+
 /**
- * Gwarantuje obecność noty prawnej niezależnie od tego, czy model posłuchał promptu.
+ * Gwarantuje notę prawną NA KOŃCU odpowiedzi, niezależnie od tego, czy model posłuchał promptu.
  * Modele lokalne pomijają ją znacznie częściej niż komercyjne.
+ *
+ * Sprawdzamy tylko końcówkę tekstu: zdanie „to moja opinia, nie porada inwestycyjna" w środku
+ * odpowiedzi (Doradca dostaje takie ramowanie w prompcie) nie może „wyłączyć" noty końcowej.
  */
 export function ensureDisclaimer(text: string, variant: 'analysis' | 'chat' = 'analysis'): string {
-  if (/porady inwestycyjnej|porad[ęy] inwestycyjn/i.test(text)) return text
+  const tail = text.trimEnd().slice(-DISCLAIMER_TAIL_CHARS)
+  if (/porady inwestycyjnej|porad[ęy] inwestycyjn/i.test(tail)) return text
   return text.trimEnd() + '\n\n' + (variant === 'chat' ? DISCLAIMER_CHAT : DISCLAIMER_ANALYSIS)
 }
 
@@ -289,16 +323,42 @@ function buildHeaders(cfg: AIConfig): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (cfg.apiKey) headers['Authorization'] = 'Bearer ' + cfg.apiKey
   if (cfg.provider === 'openrouter') headers['HTTP-Referer'] = APP_REFERER
+  // Unsloth Studio dosyła wtedy w strumieniu zdarzenia postępu (wczytywanie promptu, status
+  // wyszukiwania). Podtrzymują one timeout bezczynności przy długim prefillu dużego kontekstu.
+  // Inne serwery OpenAI-compatible ignorują nieznany nagłówek.
+  if (cfg.provider === 'local') headers['X-Unsloth-Events'] = '1'
   return headers
 }
 
-function throwForStatus(status: number, statusText: string, provider: AIProvider): void {
+/** Wyciąga komunikat z ciała błędu: OpenAI/Unsloth `{error:{message}}`, FastAPI `{detail}`. */
+async function readErrorDetail(res: Response): Promise<string | null> {
+  try {
+    const text = await res.text()
+    try {
+      const body = JSON.parse(text) as { error?: { message?: unknown } | string; detail?: unknown }
+      if (typeof body.error === 'string') return body.error
+      if (body.error && typeof body.error.message === 'string') return body.error.message
+      if (typeof body.detail === 'string') return body.detail
+      if (Array.isArray(body.detail)) {
+        return body.detail.map(d => (d as { msg?: string }).msg ?? JSON.stringify(d)).join('; ')
+      }
+    } catch { /* nie-JSON */ }
+    return text.trim().slice(0, 300) || null
+  } catch {
+    return null
+  }
+}
+
+async function throwForStatus(res: Response, provider: AIProvider): Promise<never> {
+  const { status, statusText } = res
   const where = provider === 'local' ? 'serwera lokalnego' : 'OpenRouter'
   if (status === 401 || status === 403) throw new Error('Nieprawidłowy klucz API ' + where + '.')
   if (status === 404) throw new Error('Nie znaleziono modelu lub endpointu na ' + where + ' (404).')
   if (status === 429) throw new Error('Przekroczono limit zapytań. Spróbuj za chwilę.')
   if (status >= 500) throw new Error('Błąd serwera (' + where + '): ' + status + '. Spróbuj ponownie.')
-  throw new Error('Błąd ' + where + ': ' + status + ' ' + statusText)
+  // 400/422 — serwer zwykle mówi dokładnie, co mu się nie podoba (np. brak wsparcia narzędzi)
+  const detail = await readErrorDetail(res)
+  throw new Error('Błąd ' + where + ': ' + status + ' ' + (detail ?? statusText))
 }
 
 /** Ścieżka OpenRoutera — zachowanie identyczne jak przed wprowadzeniem providerów. */
@@ -326,7 +386,7 @@ async function callBlocking(
     throw new Error(describeNetworkError(err, cfg.baseUrl))
   }
 
-  if (!res.ok) throwForStatus(res.status, res.statusText, cfg.provider)
+  if (!res.ok) await throwForStatus(res, cfg.provider)
 
   const data = await res.json() as { choices?: Array<{ message?: { content?: string } }> }
   const content = data.choices?.[0]?.message?.content
@@ -377,20 +437,32 @@ async function callStreaming(
   try {
     resetIdle()
 
+    const body: Record<string, unknown> = {
+      model: cfg.models[role],
+      messages,
+      max_tokens: cfg.maxTokens[role],
+      temperature: role === 'chat' ? 0.5 : 0.3,
+      stream: true,
+      stream_options: { include_usage: true },
+    }
+    if (isWebSearchActive(cfg, role)) {
+      // Rozszerzenie Unsloth Studio: serwer sam wykonuje narzędzie web_search (wyszukiwanie
+      // + czytanie stron) w pętli i oddaje gotową odpowiedź — tak samo jak w ich czacie.
+      // enabled_tools MUSI być podane jawnie: brak listy = WSZYSTKIE narzędzia, łącznie z
+      // python/terminal na serwerze. permission_mode 'off' — bez tego serwer czeka na
+      // potwierdzenie każdego wywołania w swoim UI (400 confirm_tool_calls).
+      body.enable_tools = true
+      body.enabled_tools = ['web_search']
+      body.permission_mode = 'off'
+    }
+
     let res: Response
     try {
       res = await fetch(cfg.baseUrl + '/chat/completions', {
         method: 'POST',
         headers: buildHeaders(cfg),
         signal: controller.signal,
-        body: JSON.stringify({
-          model: cfg.models[role],
-          messages,
-          max_tokens: cfg.maxTokens[role],
-          temperature: role === 'chat' ? 0.5 : 0.3,
-          stream: true,
-          stream_options: { include_usage: true },
-        }),
+        body: JSON.stringify(body),
       })
     } catch (err) {
       if (abortReason === 'external') throw new Error('Anulowano.')
@@ -398,7 +470,7 @@ async function callStreaming(
       throw new Error(describeNetworkError(err, cfg.baseUrl))
     }
 
-    if (!res.ok) throwForStatus(res.status, res.statusText, cfg.provider)
+    if (!res.ok) await throwForStatus(res, cfg.provider)
     if (!res.body) throw new Error('Serwer lokalny nie zwrócił strumienia odpowiedzi.')
 
     const reader = res.body.getReader()
@@ -409,6 +481,9 @@ async function callStreaming(
     let reasoningTokens = 0
     let finishReason: string | null = null
     let reportedTokensPerSec: number | null = null
+    let toolStatus: string | null = null
+    let searchCount = 0
+    let prefillPercent: number | null = null
     let lastEmit = 0
 
     const emit = (force = false) => {
@@ -418,12 +493,21 @@ async function callStreaming(
       lastEmit = now
       const elapsedMs = now - startedAt
       const total = contentTokens + reasoningTokens
+      const phase: StreamProgress['phase'] =
+        toolStatus ? 'searching'
+        : prefillPercent != null && prefillPercent < 100 ? 'prefill'
+        : total === 0 ? 'waiting'
+        : contentTokens === 0 ? 'reasoning'
+        : 'writing'
       opts.onProgress({
         contentTokens,
         reasoningTokens,
         tokensPerSec: reportedTokensPerSec ?? (elapsedMs > 0 ? (total / elapsedMs) * 1000 : null),
         elapsedMs,
-        phase: total === 0 ? 'waiting' : contentTokens === 0 ? 'reasoning' : 'writing',
+        phase,
+        toolStatus,
+        searchCount,
+        prefillPercent,
       })
     }
 
@@ -446,8 +530,31 @@ async function callStreaming(
           let chunk: any
           try { chunk = JSON.parse(payload) } catch { continue }
 
+          // Zdarzenia Unsloth Studio (nagłówek X-Unsloth-Events) — bez `choices`, z polem `type`.
+          // Nie niosą treści odpowiedzi, służą wyłącznie do pokazania postępu.
+          if (typeof chunk?.type === 'string' && !chunk.choices) {
+            if (chunk.type === 'tool_status') {
+              // Pusty content = narzędzie skończyło, model wraca do pisania
+              toolStatus = typeof chunk.content === 'string' && chunk.content.trim() ? chunk.content.trim() : null
+            } else if (chunk.type === 'tool_start') {
+              searchCount++
+            } else if (chunk.type === 'generation_progress') {
+              if (chunk.phase === 'prefill' && typeof chunk.total === 'number' && chunk.total > 0) {
+                prefillPercent = Math.min(100, Math.round((Number(chunk.processed) / chunk.total) * 100))
+              } else if (chunk.phase === 'decode') {
+                prefillPercent = null
+                if (typeof chunk.tok_per_s === 'number' && Number.isFinite(chunk.tok_per_s)) {
+                  reportedTokensPerSec = chunk.tok_per_s
+                }
+              }
+            }
+            continue
+          }
+
           const delta = chunk?.choices?.[0]?.delta
           if (delta) {
+            // Model znów generuje — wyszukiwanie i wczytywanie promptu są już za nami
+            if (delta.content || delta.reasoning_content) { toolStatus = null; prefillPercent = null }
             // Wyłącznie content trafia do raportu. reasoning_content to robocze rozumowanie
             // modelu (zwykle po angielsku) — liczymy je tylko jako postęp.
             if (typeof delta.content === 'string' && delta.content.length > 0) {

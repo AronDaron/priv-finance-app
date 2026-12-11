@@ -5,6 +5,7 @@
 import Database from 'better-sqlite3'
 import { app } from 'electron'
 import { join } from 'path'
+import { announcedCpi } from './bonds'
 
 // Typy lokalne (duplikacja z src/lib/types.ts ze względu na izolację tsconfig)
 export interface DBPortfolioAsset {
@@ -320,6 +321,13 @@ function migrateDatabase(): void {
   if (!brdCols.find(c => c.name === 'source')) {
     db.exec(`ALTER TABLE bond_reference_data ADD COLUMN source TEXT NOT NULL DEFAULT 'gus_sdp'`)
   }
+
+  // Usuń z cache parametry kredytów PKO BP, które parser wziął za warunki obligacji po przebudowie
+  // obligacjeskarbowe.pl (2026-12). Żadna emisja nie miała takich wartości.
+  db.exec(`
+    DELETE FROM bond_reference_data
+    WHERE (data_type = 'BOND_YEAR1_RATE' AND value = 14.5) OR (data_type = 'BOND_MARGIN' AND value = 1.91)
+  `)
 
   const cashTxCols = db.prepare("PRAGMA table_info(cash_transactions)").all() as { name: string }[]
   if (!cashTxCols.find(c => c.name === 'time')) {
@@ -721,14 +729,12 @@ export function upsertCpi(year: number, value: number): void {
 }
 
 export function upsertNbpRate(date: string, value: number): void {
-  db.prepare(`
-    INSERT INTO bond_reference_data (data_type, date, value)
-    VALUES ('NBP_RATE', ?, ?)
-    ON CONFLICT(data_type, year, date) DO UPDATE SET value = excluded.value
-  `).run(date, value)
+  replaceReferenceValue('NBP_RATE', date, value)
 }
 
 export function getCpiForMonth(year: number, month: number): number | null {
+  const announced = announcedCpi(year, month)
+  if (announced !== null) return announced
   const dateKey = `${year}-${String(month).padStart(2, '0')}`
   const row = db.prepare(
     `SELECT value FROM bond_reference_data WHERE data_type = 'CPI_MONTHLY' AND year = ? AND date = ?`
@@ -774,12 +780,18 @@ export function getCachedBondRate(ticker: string): number | null {
   return row?.value ?? null
 }
 
+// DELETE + INSERT zamiast ON CONFLICT: `year` jest tu NULL, a SQLite traktuje NULL-e w UNIQUE jako
+// różne — konflikt nigdy nie zachodził, więc kolejny zapis dokładał wiersz, a odczyt zwracał najstarszy.
+// `key` trafia do kolumny `date`: data (NBP_RATE) albo ticker (BOND_*).
+function replaceReferenceValue(dataType: 'NBP_RATE' | 'BOND_YEAR1_RATE' | 'BOND_MARGIN', key: string, value: number): void {
+  db.transaction(() => {
+    db.prepare('DELETE FROM bond_reference_data WHERE data_type = ? AND date = ?').run(dataType, key)
+    db.prepare('INSERT INTO bond_reference_data (data_type, date, value) VALUES (?, ?, ?)').run(dataType, key, value)
+  })()
+}
+
 export function cacheBondRate(ticker: string, rate: number): void {
-  db.prepare(`
-    INSERT INTO bond_reference_data (data_type, date, value)
-    VALUES ('BOND_YEAR1_RATE', ?, ?)
-    ON CONFLICT(data_type, year, date) DO UPDATE SET value = excluded.value
-  `).run(ticker.toUpperCase(), rate)
+  replaceReferenceValue('BOND_YEAR1_RATE', ticker.toUpperCase(), rate)
 }
 
 export function getCachedBondMargin(ticker: string): number | null {
@@ -790,11 +802,7 @@ export function getCachedBondMargin(ticker: string): number | null {
 }
 
 export function cacheBondMargin(ticker: string, margin: number): void {
-  db.prepare(`
-    INSERT INTO bond_reference_data (data_type, date, value)
-    VALUES ('BOND_MARGIN', ?, ?)
-    ON CONFLICT(data_type, year, date) DO UPDATE SET value = excluded.value
-  `).run(ticker.toUpperCase(), margin)
+  replaceReferenceValue('BOND_MARGIN', ticker.toUpperCase(), margin)
 }
 
 function seedBondReferenceData(): void {

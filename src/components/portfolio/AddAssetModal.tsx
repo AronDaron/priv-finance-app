@@ -73,15 +73,23 @@ export default function AddAssetModal({ onClose, onSuccess, editAsset }: Props) 
 
   // Auto-pobierz oprocentowanie roku 1 gdy ticker pasuje do obligacji
   useEffect(() => {
-    if (!isBond || isEditMode) return
+    if (isEditMode) return
+    if (!isBond) {
+      // Po skasowaniu i ponownym wpisaniu tego samego tickera trzeba pobrać stopę od nowa
+      fetchedForRef.current = ''
+      setRateFetching(false)
+      return
+    }
     if (fetchedForRef.current === form.ticker) return
-    fetchedForRef.current = form.ticker
+    const ticker = form.ticker
+    fetchedForRef.current = ticker
     setRateFetching(true)
     setBondYear1Rate('')
-    fetchBondYear1Rate(form.ticker).then(rate => {
+    fetchBondYear1Rate(ticker).catch(() => null).then(rate => {
+      if (fetchedForRef.current !== ticker) return  // w międzyczasie wpisano inną serię
       if (rate !== null) setBondYear1Rate(String(rate))
       setRateFetching(false)
-    }).catch(() => setRateFetching(false))
+    })
   }, [form.ticker, isBond, isEditMode])
   const metalCoins = PHYSICAL_METAL_COINS.filter(c => c.ticker === form.ticker)
   const selectedCoin = metalCoins.find(c => c.id === selectedCoinId) ?? null
@@ -96,10 +104,14 @@ export default function AddAssetModal({ onClose, onSuccess, editAsset }: Props) 
   const ozPerCoin = effectiveGrams > 0 ? gramsToTroyOz(effectiveGrams) : 0
 
   // Data zapadalności z tickera obligacji — dzień = dzień zakupu (obligacje detaliczne zapadają tego samego dnia)
-  const purchaseDay = form.purchase_date.split('-')[2]
-  const bondMaturityDate = bondParsed
-    ? `${bondParsed.maturityYear}-${String(bondParsed.maturityMonth).padStart(2, '0')}-${purchaseDay}`
-    : null
+  // (przycięty do końca miesiąca: OTS kupione 30.11 zapada 28.02)
+  let bondMaturityDate: string | null = null
+  if (bondParsed) {
+    const { maturityYear, maturityMonth } = bondParsed
+    const lastDay = new Date(Date.UTC(maturityYear, maturityMonth, 0)).getUTCDate()
+    const day = Math.min(Number(form.purchase_date.split('-')[2]) || 1, lastDay)
+    bondMaturityDate = `${maturityYear}-${String(maturityMonth).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+  }
 
   const handleSelect = (ticker: string, name: string) => {
     setForm((f) => {
@@ -153,6 +165,7 @@ export default function AddAssetModal({ onClose, onSuccess, editAsset }: Props) 
           currency: form.currency,
           purchase_date: form.purchase_date,
           gold_grams: goldGrams,
+          ...bondFields,
         })
       } else {
         await addAsset({

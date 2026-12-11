@@ -7,6 +7,7 @@
 import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import type { ActiveAIConfig, AIRole } from '../../lib/types'
+import { WEB_SEARCH_ROLES } from '../../lib/types'
 import { getActiveAIConfig } from '../../lib/api'
 
 interface Props {
@@ -25,6 +26,7 @@ export default function AIEngineBadge({ role }: Props) {
 
   const isLocal = cfg.provider === 'local'
   const model = cfg.models[role]
+  const online = isLocal && cfg.webSearch === true && WEB_SEARCH_ROLES.includes(role)
 
   return (
     <div className="flex items-center gap-1.5 text-xs">
@@ -40,6 +42,18 @@ export default function AIEngineBadge({ role }: Props) {
         {isLocal ? 'Serwer lokalny' : 'OpenRouter'}
       </span>
       <span className="text-gray-500">{model || <Link to="/settings" className="underline">wybierz model</Link>}</span>
+      {online && (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border bg-sky-500/10 border-sky-500/30 text-sky-300"
+          title="Model może przeszukiwać internet i czytać strony (Unsloth Studio web_search)"
+        >
+          <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+              d="M21 12a9 9 0 11-18 0 9 9 0 0118 0zM3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 010 18M12 3a15 15 0 000 18" />
+          </svg>
+          internet
+        </span>
+      )}
     </div>
   )
 }

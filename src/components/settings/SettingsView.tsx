@@ -53,6 +53,7 @@ export default function SettingsView() {
   const [idleTimeout, setIdleTimeout] = useState(String(DEFAULT_LOCAL_IDLE_TIMEOUT_S))
   const [maxTokensWorker, setMaxTokensWorker] = useState('20000')
   const [maxTokensChat, setMaxTokensChat] = useState('12000')
+  const [webSearch, setWebSearch] = useState(false)
 
   // Lista modeli
   const [models, setModels] = useState<RemoteModel[]>([])
@@ -73,6 +74,7 @@ export default function SettingsView() {
         setIdleTimeout(s.local_ai_idle_timeout_s ?? String(DEFAULT_LOCAL_IDLE_TIMEOUT_S))
         setMaxTokensWorker(s.local_ai_max_tokens_worker ?? '20000')
         setMaxTokensChat(s.local_ai_max_tokens_chat ?? '12000')
+        setWebSearch(s.local_ai_web_search === '1')
       })
       .finally(() => setLoading(false))
   }, [])
@@ -149,6 +151,7 @@ export default function SettingsView() {
       setSetting('local_ai_idle_timeout_s', idleTimeout),
       setSetting('local_ai_max_tokens_worker', maxTokensWorker),
       setSetting('local_ai_max_tokens_chat', maxTokensChat),
+      setSetting('local_ai_web_search', webSearch ? '1' : '0'),
     ])
     setSaved(true)
     setTimeout(() => setSaved(false), 2000)
@@ -412,6 +415,32 @@ export default function SettingsView() {
               </p>
             </div>
 
+            <div className="bg-gray-800/40 border border-gray-700/50 rounded-lg p-3">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={webSearch}
+                  onChange={e => setWebSearch(e.target.checked)}
+                  className="accent-finance-green mt-0.5"
+                />
+                <span>
+                  <span className="block text-sm text-white">
+                    Wyszukiwanie w internecie <span className="text-xs text-gray-500">(Unsloth Studio)</span>
+                  </span>
+                  <span className="block text-xs text-gray-400 mt-1">
+                    Czat AI i Doradca mogą same przeszukiwać internet i czytać strony — najnowsze wiadomości,
+                    wyniki, dywidendy, zmiany przepisów. Wyszukiwanie wykonuje serwer Unsloth Studio
+                    (narzędzie web_search), odpowiedź podaje źródła.
+                  </span>
+                  <span className="block text-xs text-gray-500 mt-1">
+                    Do zewnętrznej wyszukiwarki trafiają zapytania ułożone przez model (np. nazwy spółek), nie
+                    cały portfel. Odpowiedź trwa dłużej — model sam decyduje, ile razy szukać (zwykle kilka–kilkanaście
+                    razy). Inne serwery (Ollama, LM Studio) nie obsługują tej opcji.
+                  </span>
+                </span>
+              </label>
+            </div>
+
             <div className="grid grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs text-gray-400 mb-1.5">Limit bezczynności (s)</label>
@@ -487,7 +516,7 @@ export default function SettingsView() {
             <span className="text-gray-400">Silnik AI</span>
             <span className="text-white">
               {provider === 'local'
-                ? (localModel || 'serwer lokalny — brak modelu')
+                ? `${localModel || 'serwer lokalny — brak modelu'}${webSearch ? ' · internet' : ''}`
                 : `OpenRouter · ${orModel || DEFAULT_OPENROUTER_MODELS.worker}`}
             </span>
           </div>

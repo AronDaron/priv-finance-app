@@ -225,6 +225,19 @@ npm run build:win
 Gotowy instalator znajdziesz w katalogu `dist/`.
 Na Linuxie wymagane Wine. Na Windows działa natywnie.
 
+### Testy
+
+```bash
+npm test
+```
+
+Testy (Vitest, katalog `tests/`) sprawdzają wyłącznie **matematykę finansową** — nie dotykają UI, sieci ani bazy:
+
+- **Obligacje** (`bonds.test.ts`) — wszystkie trzy modele (kapitalizacja roczna EDO/TOS, kupon roczny COI, kupon miesięczny ROR) na przykładach policzonych ręcznie z metodologii MF: zaokrąglenie groszowe per sztuka, dni rzeczywiste i lata przestępne, zasada T-2 dla CPI, marża domyślna, stan `PENDING_GUS_DATA`
+- **FIRE** (`fireMath.test.ts`) — wzory analityczne (wartość przyszła renty, procent składany), Belka 19% od zysku vs IKE 0% / IKZE 10%, inflacja, przecięcie linii FIRE = rok osiągnięcia, faza wypłat, plus scenariusz łączny na przykładowych danych
+
+Wartości oczekiwane pochodzą z niezależnych obliczeń, nie z uruchomienia testowanego kodu — test wykryje, jeśli zmiana w `bonds.ts` albo `fireMath.ts` przesunie wynik choćby o grosz.
+
 ---
 
 ## 💾 Dane użytkownika

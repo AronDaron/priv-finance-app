@@ -135,6 +135,7 @@ export default function AdvisorView() {
         <h1 className="text-white text-xl font-bold">Doradca</h1>
         <p className="text-gray-500 text-xs mt-0.5">
           Opisz, czego szukasz — AI przeanalizuje spółki na podstawie realnych danych z Yahoo Finance
+          i uwzględni to, co już masz w portfelu
         </p>
         <div className="mt-1.5"><AIEngineBadge role="advisor" /></div>
       </div>

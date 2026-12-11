@@ -10,7 +10,8 @@
     "build": "electron-vite build && electron-builder",
     "build:win": "node scripts/build-win.cjs",
     "preview": "electron-vite preview",
-    "postinstall": "electron-rebuild"
+    "postinstall": "electron-rebuild",
+    "test": "vitest run"
   },
   "build": {
     "appId": "com.priv.finance-app",
@@ -36,6 +37,7 @@
     "react-markdown": "^10.1.0",
     "react-router-dom": "^7.13.1",
     "recharts": "^3.8.0",
+    "remark-gfm": "^4.0.1",
     "technicalindicators": "^3.1.0",
     "yahoo-finance2": "^3.13.2"
   },
@@ -55,6 +57,7 @@
     "postcss": "^8.5.8",
     "tailwindcss": "^3.4.19",
     "typescript": "^5.9.3",
-    "vite": "^7.3.1"
+    "vite": "^7.3.1",
+    "vitest": "^5.0.1"
   }
 }

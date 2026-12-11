@@ -173,20 +173,83 @@ export interface AdvisorPromptParams {
   dataDate: string
   /** Kursy walut notowań → PLN, żeby model mógł przeliczyć budżet podany w złotówkach */
   fxRates?: Record<string, number>
+  /**
+   * Model ma narzędzie web_search (serwer lokalny Unsloth Studio): sprawdza świeże wiadomości,
+   * a przy automatycznym doborze może też zaproponować spółkę spoza listy — po sprawdzeniu jej
+   * notowań w sieci i z podaniem źródeł. Lista z Yahoo pozostaje punktem wyjścia.
+   */
+  webSearch?: boolean
+  /** Opis aktualnego portfela użytkownika: pozycje z udziałami, konta (IKE/IKZE), gotówka, struktura */
+  portfolioSection?: string
+  /** Użytkownik sam zaznaczył spółki w tabeli — analiza dotyczy tylko ich, także przy wyszukiwaniu */
+  manualSelection?: boolean
 }
 
 export function buildAdvisorPrompt(params: AdvisorPromptParams): { system: string; user: string } {
-  const { userQuery, profiles, exchangeLabel, portfolioTickers, dataDate, fxRates } = params
+  const {
+    userQuery, profiles, exchangeLabel, portfolioTickers, dataDate, fxRates,
+    webSearch, portfolioSection, manualSelection,
+  } = params
   const inPortfolio = new Set(portfolioTickers.map(t => t.toUpperCase()))
+  // Z internetem model może sam sprawdzić notowania spółek spoza listy — ograniczanie go do listy
+  // z Yahoo nie ma wtedy sensu. Wyjątek: ręczne zaznaczenie w tabeli to jawna decyzja użytkownika.
+  const openUniverse = !!webSearch && !manualSelection
 
-  const system =
+  const system = [
     'Jesteś analitykiem giełdowym. Piszesz po polsku, konkretnie i rzeczowo, używając markdown: ' +
-    '**bold** dla kluczowych liczb, listy punktowane dla argumentów i ryzyk. ' +
+      '**bold** dla kluczowych liczb, listy punktowane dla argumentów i ryzyk.',
     'Odpowiadasz DOKŁADNIE na to, o co pyta użytkownik — jeśli szuka spółek dywidendowych, oceniasz ' +
-    'dywidendy; jeśli wzrostowych, oceniasz dynamikę przychodów i zysków; jeśli tanich, oceniasz wycenę. ' +
+      'dywidendy; jeśli wzrostowych, oceniasz dynamikę przychodów i zysków; jeśli tanich, oceniasz wycenę.',
     'Gdy użytkownik podaje kwotę do zainwestowania, ZAWSZE przeliczasz ją na konkretną liczbę akcji ' +
-    'i spodziewany dochód. Opierasz się WYŁĄCZNIE na danych podanych w wiadomości użytkownika. ' +
-    'Nigdy nie podajesz spółek spoza przekazanej listy i nigdy nie wymyślasz liczb, których nie ma w danych.'
+      'i spodziewany dochód.',
+    // Ramowanie odpowiedzi: bez tego modele asekurują się, odmawiają wskazania spółek albo rozmywają
+    // odpowiedź zastrzeżeniami. Nota prawna i tak jest dopisywana w kodzie (ensureDisclaimer).
+    'Twoja odpowiedź to Twoja indywidualna opinia analityczna — odpowiedź na pytanie użytkownika, a NIE ' +
+      'porada inwestycyjna ani rekomendacja w rozumieniu przepisów prawa. Użytkownik jest tego świadomy, ' +
+      'decyzje podejmuje samodzielnie i na własną odpowiedzialność, a aplikacja automatycznie dopisuje notę ' +
+      'prawną na końcu odpowiedzi. Dlatego mów wprost: wskaż konkretne spółki, swoją kolejność preferencji ' +
+      'i uzasadnienie. Nie odmawiaj odpowiedzi, nie uciekaj w ogólniki i nie dopisuj własnych zastrzeżeń prawnych.',
+    portfolioSection
+      ? 'Znasz aktualny portfel użytkownika — oceniasz rekomendacje także przez pryzmat tego, co już posiada.'
+      : '',
+    webSearch
+      ? 'Masz narzędzie web_search (wyszukiwanie i czytanie stron). Sprawdzasz nim najnowsze wiadomości ' +
+        'o rozważanych spółkach: zapowiedzi i cięcia dywidend, świeże wyniki, zmiany regulacyjne i podatkowe, ' +
+        'przejęcia, problemy prawne.' +
+        (openUniverse
+          ? ' Możesz nim też sprawdzić aktualne notowania i dane spółek spoza przekazanej listy, jeśli lepiej ' +
+            'odpowiadają na pytanie.'
+          : '') +
+        ' Informacje z internetu zawsze opatrujesz źródłem (serwis + link) i datą.'
+      : 'Opierasz się WYŁĄCZNIE na danych podanych w wiadomości użytkownika.',
+    openUniverse
+      ? 'Nigdy nie wymyślasz liczb — każda liczba pochodzi z przekazanych danych albo ze źródła internetowego, które podajesz.'
+      : 'Nigdy nie podajesz spółek spoza przekazanej listy i nigdy nie wymyślasz liczb, których nie ma w danych.',
+  ].filter(Boolean).join(' ')
+
+  const listRule = manualSelection
+    ? '- Analizuj WYŁĄCZNIE spółki z powyższej listy — użytkownik sam je wybrał.'
+    : openUniverse
+      ? '- Spółki z listy mają komplet sprawdzonych danych z Yahoo — to punkt wyjścia. Możesz zaproponować także ' +
+        'spółkę SPOZA listy, jeśli wyraźnie lepiej odpowiada na zapytanie, ale tylko po sprawdzeniu w internecie ' +
+        'jej aktualnego kursu i kluczowych danych (dywidenda, wycena, zadłużenie). Oznacz ją [SPOZA LISTY], ' +
+        'a przy jej liczbach podaj źródło i datę.'
+      : '- Rekomenduj WYŁĄCZNIE spółki z powyższej listy. Nie dodawaj żadnych innych tickerów.'
+
+  const numbersRule = webSearch
+    ? '- Wskaźniki spółek z listy (cena, wycena, dywidendy, marże, bilans) bierz z powyższych danych lub z nich ' +
+      'wyliczaj. Liczby z internetu (spółki spoza listy, kwota nowego podatku itp.) podawaj tylko ze źródłem i datą.'
+    : '- Każda liczba, którą podajesz, musi pochodzić z powyższych danych lub być z nich wyliczona.'
+
+  const portfolioRules = portfolioSection
+    ? [
+        '- Uwzględnij sekcję TWÓJ PORTFEL: nie pogłębiaj nadmiernej koncentracji (pojedyncza spółka, sektor, ' +
+          'waluta, kraj) i pokaż, jak rekomendacja zmieni strukturę portfela.',
+        '- Gotówka na kontach to informacja, NIE limit. Budżet wynika z zapytania użytkownika — jeśli go nie podał, ' +
+          'nie zakładaj kwoty (możesz najwyżej zasugerować, jaką część wolnej gotówki rozsądnie przeznaczyć).',
+        '- Jeśli użytkownik ma konta IKE/IKZE, wskaż, na którym koncie zakup ma największy sens podatkowo.',
+      ].join('\n') + '\n'
+    : ''
 
   // Kursy tylko dla walut faktycznie występujących na liście
   const usedCurrencies = [...new Set(profiles.map(p => p.currency))]
@@ -205,8 +268,12 @@ export function buildAdvisorPrompt(params: AdvisorPromptParams): { system: strin
   const user = `## CZEGO SZUKA UŻYTKOWNIK
 
 ${userQuery.trim()}
+${portfolioSection ? `
+## TWÓJ PORTFEL (stan aktualny — kontekst, nie ograniczenie)
 
-## DOSTĘPNE SPÓŁKI (${exchangeLabel}, ${profiles.length} pozycji)
+${portfolioSection}
+` : ''}
+## ${openUniverse ? 'SPÓŁKI ZE SPRAWDZONYMI DANYMI — PUNKT WYJŚCIA' : 'DOSTĘPNE SPÓŁKI'} (${exchangeLabel}, ${profiles.length} pozycji)
 
 Dane z ${dataDate}, źródło: Yahoo Finance — realne wartości rynkowe i historyczne wypłaty dywidend.
 ${fxLines.length > 0 ? `\nKURSY WALUT (do przeliczeń budżetu):\n${fxLines.join('\n')}\n` : ''}
@@ -217,16 +284,17 @@ ${list}
 Dobierz spółki, które najlepiej odpowiadają na powyższe zapytanie użytkownika, i uzasadnij wybór.
 
 KRYTYCZNE ZASADY — przestrzegaj bezwzględnie:
-- Rekomenduj WYŁĄCZNIE spółki z powyższej listy. Nie dodawaj żadnych innych tickerów.
-- Każda liczba, którą podajesz, musi pochodzić z powyższych danych lub być z nich wyliczona.
+${listRule}
+${numbersRule}
 - Jeśli czegoś brakuje w danych, napisz wprost „brak danych" zamiast zgadywać.
 - Skup się na kryteriach, o które pyta użytkownik. Pozostałe aspekty poruszaj tylko wtedy, gdy stanowią istotne ryzyko.
 - Jeśli żadna spółka nie spełnia oczekiwań użytkownika, powiedz to wprost zamiast dopasowywać na siłę.
-- Spółki oznaczone [JUŻ W PORTFELU] omawiaj pod kątem dokupienia, nie pierwszego zakupu.
+- Spółki oznaczone [JUŻ W PORTFELU] omawiaj pod kątem dokupienia, nie pierwszego zakupu${portfolioSection ? ' — z uwzględnieniem ich obecnego udziału w portfelu' : ''}.
 - Wskaż sygnały ostrzegawcze widoczne w danych (payout powyżej 100%, malejące wypłaty, ujemne marże, dług znacznie przewyższający gotówkę, ujemny FCF).
-
+${portfolioRules}${webSearch ? `- Zanim wydasz rekomendację, sprawdź w internecie najnowsze wiadomości o każdej rekomendowanej spółce. Jeśli znajdziesz coś, co zmienia ocenę (np. zapowiedź obniżenia dywidendy, nowy podatek, ostrzeżenie o wynikach), uwzględnij to i podaj źródło. Dane liczbowe z listy mają pierwszeństwo przed liczbami z artykułów.
+` : ''}
 JEŚLI UŻYTKOWNIK PODAŁ KWOTĘ DO ZAINWESTOWANIA — dla każdej rekomendowanej spółki policz i podaj:
-- ile pełnych akcji kupi za tę kwotę (kwota ÷ cena 1 akcji; przy walucie innej niż PLN najpierw przelicz kursem powyżej)
+- ile pełnych akcji kupi za tę kwotę (kwota ÷ cena 1 akcji; przy walucie innej niż PLN najpierw przelicz kursem powyżej${openUniverse ? '; dla spółek [SPOZA LISTY] użyj kursu z internetu i podaj jego datę' : ''})
 - faktyczny koszt zakupu i ile gotówki zostanie niewykorzystane
 - spodziewaną roczną dywidendę brutto (liczba akcji × roczna kwota na akcję), również w PLN
 - zaznacz, jeśli za podaną kwotę nie da się kupić ani jednej akcji
@@ -235,7 +303,10 @@ Struktura odpowiedzi:
 1. **Rekomendacje** — 3–5 spółek najlepiej pasujących do zapytania, każda z konkretnym uzasadnieniem liczbowym (oraz wyliczeniem dla budżetu, jeśli został podany)
 2. **Dlaczego nie inne** — krótko, które spółki odpadły i z jakiego powodu
 3. **Ryzyka** — co może się nie udać w przypadku rekomendowanych spółek
-4. **Uwaga o dywersyfikacji** — czy wskazane spółki nie koncentrują się w jednym sektorze`
+4. **Uwaga o dywersyfikacji** — ${portfolioSection
+    ? 'jak rekomendacje zmienią strukturę Twojego portfela (sektory, waluty, koncentracja na pojedynczych spółkach)'
+    : 'czy wskazane spółki nie koncentrują się w jednym sektorze'}${webSearch ? `
+5. **Źródła** — lista linków do artykułów, z których skorzystałeś` : ''}`
 
   return { system, user }
 }

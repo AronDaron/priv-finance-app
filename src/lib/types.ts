@@ -541,14 +541,25 @@ export interface AIProgress {
   reasoningTokens: number
   tokensPerSec: number | null
   elapsedMs: number
-  phase: 'waiting' | 'reasoning' | 'writing'
+  phase: 'waiting' | 'prefill' | 'reasoning' | 'searching' | 'writing'
+  toolStatus?: string | null      // np. 'Searching: Orlen dywidenda 2026' / 'Reading: bankier.pl'
+  searchCount?: number            // liczba wykonanych wyszukiwań / odczytów stron
+  prefillPercent?: number | null  // wczytywanie promptu 0–100 (Unsloth Studio)
 }
+
+/**
+ * Role korzystające z wyszukiwania w internecie, gdy jest włączone (serwer lokalny Unsloth Studio).
+ * Lustro electron/main/aiProvider.ts WEB_SEARCH_ROLES.
+ */
+export const WEB_SEARCH_ROLES: AIRole[] = ['chat', 'advisor']
 
 /** Aktywna konfiguracja AI widoczna dla renderera (bez klucza API). */
 export interface ActiveAIConfig {
   provider: AIProvider
   models: Record<AIRole, string>
   baseUrl: string
+  /** Wyszukiwanie w internecie włączone (tylko serwer lokalny) — dotyczy ról z WEB_SEARCH_ROLES */
+  webSearch?: boolean
 }
 
 /** Klucze ustawień AI w tabeli settings (Electron) / localStorage (dev). */
@@ -564,6 +575,7 @@ export const AI_SETTING_KEYS = [
   'local_ai_idle_timeout_s',
   'local_ai_max_tokens_worker',
   'local_ai_max_tokens_chat',
+  'local_ai_web_search',          // '1' = czat i Doradca mogą szukać w internecie (Unsloth Studio)
 ] as const
 
 export const DEFAULT_LOCAL_IDLE_TIMEOUT_S = 120

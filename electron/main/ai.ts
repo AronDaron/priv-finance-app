@@ -3,6 +3,7 @@ import { gramsToTroyOz } from '../../src/lib/types'
 import {
   callChatCompletion,
   ensureDisclaimer,
+  isWebSearchActive,
   DEFAULT_OPENROUTER_MODELS,
   type AIConfig,
   type CallOptions,
@@ -197,6 +198,8 @@ export interface PortfolioAnalysisParams {
     portfolioSharePercent: number
     workerReport: string
     gold_grams?: number | null
+    /** Konto, na którym jest pozycja, np. „Moje IKE [IKE, Długoterminowy]" */
+    account?: string
   }>
   totalValuePLN: number
   totalPnlPercent: number
@@ -219,6 +222,7 @@ export async function analyzePortfolio(params: PortfolioAnalysisParams): Promise
       const oz = gramsToTroyOz(totalGrams)
       line += ` [METAL FIZYCZNY: ${a.gold_grams}g/szt, łącznie ${totalGrams.toFixed(2)}g = ${oz.toFixed(4)} oz troy]`
     }
+    if (a.account) line += ` | konto: ${a.account}`
     return line
   }).join('\n')
 
@@ -267,6 +271,7 @@ ${reportLines}
 Napisz wyczerpującą analizę portfela.
 
 KRYTYCZNE ZASADY — przestrzegaj bezwzględnie:
+- Każda pozycja, obligacja i saldo gotówki ma podane konto (portfel z tagami). Instrukcje dla tagu (np. IKE) dotyczą WYŁĄCZNIE pozycji z tego konta.
 - Analizy per spółka powyżej są wygenerowane bez kontekstu portfela — ich rekomendacje (KUP/SPRZEDAJ) mogą być sprzeczne z charakterem portfela. Twoim zadaniem jest je ZREINTERPRETOWAĆ przez pryzmat tagów portfela.
 - Dla portfela IKE/IKZE: nigdy nie rekomenduj sprzedaży/likwidacji pozycji — to konto emerytalne z preferencjami podatkowymi, sprzedaż niszczy korzyści podatkowe.
 - Dla portfela Dywidendowy: spółki dywidendowe trzymamy długoterminowo dla dochodu pasywnego — przewartościowanie techniczne (RSI) NIE jest powodem do sprzedaży.
@@ -368,6 +373,20 @@ export interface ChatMessage {
 }
 
 /**
+ * Dopisywane do kontekstu czatu, gdy serwer lokalny ma włączone wyszukiwanie (Unsloth web_search).
+ * Bez tego model trzyma się instrukcji „powołuj się na powyższe dane" i nie sięga do sieci nawet
+ * przy pytaniach o bieżące wydarzenia.
+ */
+const CHAT_WEB_SEARCH_NOTE = `
+
+=== DOSTĘP DO INTERNETU ===
+Masz narzędzie web_search: wyszukuje w internecie i potrafi przeczytać wskazaną stronę (parametr url).
+- Używaj go, gdy pytanie dotyczy bieżących wydarzeń, najnowszych wiadomości, wyników kwartalnych, dywidend, decyzji regulacyjnych albo spółek/instrumentów, których nie ma w danych powyżej — oraz gdy użytkownik pyta, w co zainwestować.
+- Dane portfela, ceny i wskaźniki z kontekstu powyżej są aktualne i mają pierwszeństwo — nie szukaj ich w sieci ponownie.
+- Przy informacjach z internetu podawaj źródło (nazwa serwisu + link) i datę publikacji, jeśli jest znana. Oddzielaj fakty ze źródeł od własnych wniosków.
+- Formułuj zapytania konkretnie (nazwa spółki/tickera + temat + miesiąc i rok), a w razie potrzeby otwórz najbardziej wiarygodny wynik, żeby przeczytać szczegóły.`
+
+/**
  * Konwersacyjny agent AI z kontekstem portfela.
  * Przyjmuje gotowy systemContext (zbudowany w index.ts z danych DB + yahoo-finance2)
  * oraz historię konwersacji i wysyła do aktywnego providera (OpenRouter lub serwer lokalny).
@@ -378,8 +397,9 @@ export async function chatWithPortfolio(
   cfg: AIConfig,
   opts?: CallOptions
 ): Promise<string> {
+  const system = isWebSearchActive(cfg, 'chat') ? systemContext + CHAT_WEB_SEARCH_NOTE : systemContext
   const chatMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-    { role: 'system', content: systemContext },
+    { role: 'system', content: system },
     ...messages.map(m => ({ role: m.role as 'user' | 'assistant', content: m.content })),
   ]
   const text = await callChatCompletion(chatMessages, 'chat', cfg, opts ?? {})

@@ -1,5 +1,5 @@
 // electron/main/index.ts
-import { app, BrowserWindow, ipcMain, Menu } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron'
 import { join, dirname } from 'path'
 
 // Tryb portable — dane obok .exe w folderze "Data/" zamiast %APPDATA%
@@ -72,16 +72,21 @@ import {
   getDividendCache,
   upsertDividendEntry,
   getDividendCacheAge,
-  type DBNewsItem,
   type DBPortfolioAsset,
   type DBPortfolio,
-  type DBCashAccount,
-  type DBCashTransaction,
-  type DBTransaction,
-  type DBAIReport,
 } from './database'
+import {
+  buildChatContext,
+  describePortfolioForAdvisor,
+  fetchFxRates,
+  portfolioLabel,
+  parseTags,
+  calcCashPnl,
+  type CtxBondValue,
+  type CtxPortfolio,
+} from './portfolioContext'
 import { analyzeStock, analyzePortfolio, analyzeRegion, chatWithPortfolio, WORKER_MODEL, MANAGER_MODEL, WORLD_MODEL, type ChatMessage, type GlobalMacroContext } from './ai'
-import { buildAIConfig, assertAIConfig, listRemoteModels, ensureDisclaimer, type AIConfig, type StreamProgress } from './aiProvider'
+import { buildAIConfig, assertAIConfig, listRemoteModels, ensureDisclaimer, isWebSearchActive, type AIConfig, type StreamProgress } from './aiProvider'
 import { calculateBondValue, fetchNbpRates, fetchBondYear1Rate, fetchGusAnnualCpi, fetchGusMonthCpi, fetchStooqMonthCpi, fetchTradingEconomicsCpi } from './bonds'
 import { fetchAndScoreExchange, EXCHANGE_CONFIG, withConcurrencyLimit } from './stockScreener'
 import { selectCandidates, buildAdvisorPrompt, advisorTickers } from './stockAdvisor'
@@ -142,277 +147,24 @@ function buildMacroContext(m: GlobalMarketData, regime: MarketRegime): GlobalMac
   }
 }
 
-// ─── Chat RAG helpers ─────────────────────────────────────────────────────────
+// ─── Kontekst portfela dla AI ─────────────────────────────────────────────────
+// Budowanie kontekstu czatu i opisu portfela dla Doradcy siedzi w portfolioContext.ts —
+// wspólnym dla Electrona i trybu dev, żeby oba backendy wysyłały modelowi te same dane.
 
-/** Agreguje dzienne świece OHLCV do miesięcznych podsumowań */
-function aggregateToMonthly(
-  candles: Array<{ time: number; open: number; close: number; high: number; low: number }>
-): Array<{ month: string; open: number; close: number; high: number; low: number; changePercent: number }> {
-  const byMonth = new Map<string, typeof candles>()
-  for (const c of candles) {
-    const d = new Date(c.time * 1000)
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-    if (!byMonth.has(key)) byMonth.set(key, [])
-    byMonth.get(key)!.push(c)
-  }
-  return Array.from(byMonth.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([month, cs]) => ({
-      month,
-      open: cs[0].open,
-      close: cs[cs.length - 1].close,
-      high: Math.max(...cs.map(c => c.high)),
-      low: Math.min(...cs.map(c => c.low)),
-      changePercent: cs[0].open > 0 ? ((cs[cs.length - 1].close - cs[0].open) / cs[0].open) * 100 : 0,
-    }))
+function toCtxPortfolios(portfolios: DBPortfolio[]): CtxPortfolio[] {
+  return portfolios.map(p => ({ id: p.id, name: p.name, tags: parseTags(p.tags) }))
 }
 
-/** Buduje zapytanie FTS5 z tickerów portfela i słów kluczowych pytania */
-function buildNewsQuery(question: string, assets: Array<{ ticker: string; name: string }>): string {
-  const terms: Set<string> = new Set()
-  const sanitize = (s: string) => s.replace(/["*()+,\-]/g, ' ').trim()
-  for (const a of assets) {
-    const base = sanitize(a.ticker.split('.')[0])
-    if (base.length >= 2) terms.add(base)
-    const firstWord = sanitize(a.name.split(/[\s,]/)[0])
-    if (firstWord.length > 3) terms.add(`"${firstWord}"`)
+/** Wyceny obligacji z danych CPI/NBP w SQLite. Brak danych (PENDING_GUS_DATA) → pozycja wyceniona nominałem. */
+function bondValuesFor(assets: DBPortfolioAsset[]): Map<number, CtxBondValue> {
+  const today = new Date().toISOString().split('T')[0]
+  const values = new Map<number, CtxBondValue>()
+  for (const bond of assets.filter(a => a.asset_type === 'bond')) {
+    try {
+      values.set(bond.id, calculateBondValue(bond, today, getCpiForYear, getNbpRateForDate, () => getCachedBondMargin(bond.ticker), getCpiForMonth))
+    } catch { /* PENDING_GUS_DATA lub brak danych */ }
   }
-  const stopwords = new Set(['portfel', 'spółka', 'akcje', 'przez', 'które', 'kiedy', 'dlaczego', 'jaka', 'jakie', 'będzie', 'mojego', 'moim'])
-  question.split(/\s+/)
-    .map(w => sanitize(w.replace(/[?!.,]/g, '')))
-    .filter(w => w.length > 4 && !stopwords.has(w.toLowerCase()))
-    .slice(0, 5)
-    .forEach(w => terms.add(w))
-  return Array.from(terms).slice(0, 12).join(' OR ')
-}
-
-/** Liczy średni ważony kurs zakupu i P&L dla konta gotówkowego */
-function calcCashPnl(
-  cashTxs: DBCashTransaction[],
-  portfolioId: number,
-  currency: string,
-  currentRatePln: number
-): { avgRate: number; trackedAmount: number; pnl: number; pnlPct: number } | null {
-  if (currency === 'PLN') return null
-  const deposits = cashTxs.filter(
-    t => t.portfolio_id === portfolioId && t.currency === currency && t.type === 'deposit' && t.purchase_rate != null
-  )
-  if (deposits.length === 0) return null
-  const trackedAmount = deposits.reduce((s, t) => s + t.amount, 0)
-  const totalCost = deposits.reduce((s, t) => s + t.amount * (t.purchase_rate ?? 0), 0)
-  const avgRate = totalCost / trackedAmount
-  const pnl = trackedAmount * (currentRatePln - avgRate)
-  const pnlPct = ((currentRatePln / avgRate) - 1) * 100
-  return { avgRate, trackedAmount, pnl, pnlPct }
-}
-
-/** Buduje system prompt z pełnym kontekstem portfela dla AI Agenta */
-function buildChatSystemContext(params: {
-  assets: DBPortfolioAsset[]
-  quotes: Map<string, { price: number; currency: string; changePercent: number }>
-  portfolios: DBPortfolio[]
-  transactions: DBTransaction[]
-  cashAccounts: DBCashAccount[]
-  cashTransactions: DBCashTransaction[]
-  priceHistories: Map<string, ReturnType<typeof aggregateToMonthly>>
-  globalMarket: GlobalMarketData | null
-  regime: MarketRegime | null
-  news: DBNewsItem[]
-  aiReports: DBAIReport[]
-  usdPln: number
-  eurPln: number
-  today: string
-  bondValues?: Map<number, { totalValue: number; bondYearNum: number; currentYearRate: number; maturityDate: string; isMatured: boolean }>
-  fundamentals?: Map<string, FundamentalData>
-}): string {
-  const { assets, quotes, portfolios, transactions, cashAccounts, cashTransactions, priceHistories, globalMarket, regime, news, aiReports, usdPln, eurPln, today, bondValues, fundamentals } = params
-  const toPln = (amount: number, currency: string) =>
-    currency === 'PLN' ? amount : currency === 'USD' ? amount * usdPln : currency === 'EUR' ? amount * eurPln : amount
-
-  // --- Portfolio snapshot ---
-  let totalValuePLN = 0
-  const assetLines: string[] = []
-  for (const a of assets) {
-    if (a.asset_type === 'bond') continue  // obligacje obsługiwane osobno poniżej
-    const q = quotes.get(a.ticker)
-    if (!q) continue
-    // Dla metali fizycznych: cena spot USD/oz × oz/monetę → cena USD/monetę
-    const ozPerCoin = a.gold_grams ? gramsToTroyOz(a.gold_grams) : null
-    const priceInCurrency = ozPerCoin ? q.price * ozPerCoin : q.price
-    const pricePLN = toPln(priceInCurrency, ozPerCoin ? 'USD' : q.currency)
-    const valuePLN = pricePLN * a.quantity
-    totalValuePLN += valuePLN
-    const purchasePLN = toPln(a.purchase_price, a.currency)
-    const pnl = purchasePLN > 0 ? ((pricePLN - purchasePLN) / purchasePLN * 100).toFixed(1) : '0.0'
-    const ch = q.changePercent >= 0 ? `+${q.changePercent.toFixed(2)}%` : `${q.changePercent.toFixed(2)}%`
-    const pnlStr = parseFloat(pnl) >= 0 ? `+${pnl}%` : `${pnl}%`
-    assetLines.push(`  ${a.ticker} (${a.name}): ${a.quantity} szt. × ${priceInCurrency.toFixed(2)} ${ozPerCoin ? 'USD' : q.currency} = ${valuePLN.toFixed(0)} PLN | P&L: ${pnlStr} | Dziś: ${ch}${a.purchase_date ? ` | Zakup: ${a.purchase_date}` : ''}`)
-  }
-
-  // Obligacje skarbowe — brak kwotowań Yahoo Finance, wycena z DB
-  const bondAssets = assets.filter(a => a.asset_type === 'bond')
-  const bondLines: string[] = []
-  for (const a of bondAssets) {
-    const bv = bondValues?.get(a.id)
-    const costBasis = a.quantity * 100
-    if (bv) {
-      totalValuePLN += bv.totalValue
-      const pnlPLN = bv.totalValue - costBasis
-      bondLines.push(`  ${a.ticker} (${a.name}): ${a.quantity} szt. × 100 PLN = ${bv.totalValue.toFixed(0)} PLN | P&L: ${pnlPLN >= 0 ? '+' : ''}${pnlPLN.toFixed(2)} PLN | Rok ${bv.bondYearNum}, stopa ${(bv.currentYearRate * 100).toFixed(2)}%, zapada ${bv.maturityDate}${bv.isMatured ? ' [ZAPADŁA]' : ''}`)
-    } else {
-      totalValuePLN += costBasis
-      bondLines.push(`  ${a.ticker} (${a.name}): ${a.quantity} szt. × 100 PLN = ${costBasis} PLN nominał, zakup ${a.purchase_date ?? '?'}, zapada ${a.bond_maturity_date ?? '?'}, opr. roku 1: ${a.bond_year1_rate?.toFixed(2) ?? '?'}% [CPI pending]`)
-    }
-  }
-
-  const sections: string[] = [
-    `Jesteś asystentem finansowym z pełnym dostępem do portfela inwestycyjnego użytkownika. Odpowiadaj WYŁĄCZNIE po polsku. Używaj markdown do formatowania. Data: ${today}.`,
-    '',
-    `=== PORTFEL (${today}) ===`,
-    `Łączna wartość aktywów: ~${totalValuePLN.toFixed(0)} PLN | USD/PLN: ${usdPln.toFixed(2)} | EUR/PLN: ${eurPln.toFixed(2)}`,
-    ...assetLines,
-    ...(bondLines.length > 0 ? ['', `OBLIGACJE SKARBOWE (${bondLines.length} poz.):`, ...bondLines] : []),
-  ]
-
-  const pfLines = portfolios.map(p => {
-    const tags = p.tags ? JSON.parse(p.tags) as string[] : []
-    return `  ${p.name}${tags.length ? ' [' + tags.join(', ') + ']' : ''}`
-  })
-  if (pfLines.length > 0) sections.push('', 'PORTFELE:', ...pfLines)
-
-  let cashTotalPLN = 0
-  const cashLines = cashAccounts
-    .filter(c => c.balance !== 0)
-    .map(c => {
-      const currentRatePln = toPln(1, c.currency)
-      const valuePLN = c.balance * currentRatePln
-      cashTotalPLN += valuePLN
-      const plnNote = c.currency !== 'PLN' ? ` (~${valuePLN.toFixed(0)} PLN)` : ''
-      const pnl = calcCashPnl(cashTransactions, c.portfolio_id, c.currency, currentRatePln)
-      const pnlNote = pnl
-        ? ` | P&L: ${pnl.pnl >= 0 ? '+' : ''}${pnl.pnl.toFixed(2)} PLN (${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(2)}%, kurs zakupu: ${pnl.avgRate.toFixed(4)}, obecny: ${currentRatePln.toFixed(4)}, śledzone: ${pnl.trackedAmount.toFixed(2)} ${c.currency})`
-        : ''
-      return `  ${c.currency}: ${c.balance.toFixed(2)}${plnNote}${pnlNote}`
-    })
-  sections.push('', 'GOTÓWKA (konta gotówkowe):',
-    ...(cashLines.length > 0 ? cashLines : ['  brak depozytów gotówkowych']),
-    `  Razem gotówka: ~${cashTotalPLN.toFixed(0)} PLN`,
-    `ŁĄCZNIE (aktywa + gotówka): ~${(totalValuePLN + cashTotalPLN).toFixed(0)} PLN`,
-  )
-
-  // --- Transactions (last 12 months) ---
-  const cutoffDate = new Date()
-  cutoffDate.setFullYear(cutoffDate.getFullYear() - 1)
-  const cutoff = cutoffDate.toISOString().split('T')[0]
-  const recentTx = transactions.filter(t => t.date >= cutoff).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 60)
-  if (recentTx.length > 0) {
-    const txLines = recentTx.map(t => {
-      const fee = t.fee > 0 ? `, prowizja ${t.fee} ${t.fee_type === 'percent' ? '%' : t.currency}` : ''
-      return `  ${t.date} ${t.type.toUpperCase()} ${t.ticker}: ${t.quantity} szt. × ${t.price} ${t.currency}${fee}`
-    })
-    sections.push('', `=== TRANSAKCJE (ostatnie 12 mies., ${recentTx.length} pozycji) ===`, ...txLines)
-  }
-
-  // --- Price histories ---
-  if (priceHistories.size > 0) {
-    sections.push('', '=== HISTORIA CEN (miesięczna, wybrane spółki) ===')
-    for (const [ticker, monthly] of priceHistories.entries()) {
-      const asset = assets.find(a => a.ticker === ticker)
-      sections.push(`\n${ticker} (${asset?.name ?? ticker}):`)
-      sections.push('  Miesiąc  | Otwarcie | Zamknięcie | Zmiana')
-      for (const m of monthly) {
-        const ch = m.changePercent >= 0 ? `+${m.changePercent.toFixed(1)}%` : `${m.changePercent.toFixed(1)}%`
-        sections.push(`  ${m.month}  | ${m.open.toFixed(2)} | ${m.close.toFixed(2)} | ${ch}`)
-      }
-    }
-  }
-
-  // --- Macro ---
-  if (globalMarket) {
-    const m = globalMarket
-    const vixLevel = m.indices.VIX.price < 15 ? 'spokój' : m.indices.VIX.price < 25 ? 'umiarkowany' : m.indices.VIX.price < 35 ? 'wysoki' : 'panika'
-    const ch = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`
-    const regimeLine = regime ? buildRegimeSummary(regime) : null
-    sections.push(
-      '', '=== MAKROEKONOMIA ===',
-      `  VIX: ${m.indices.VIX.price.toFixed(1)} (${vixLevel}) | US10Y: ${m.bonds.US10Y.price.toFixed(2)}%`,
-      `  S&P500: ${m.indices.SP500.price.toFixed(0)} (${m.indices.SP500.changePercent >= 0 ? '+' : ''}${m.indices.SP500.changePercent.toFixed(2)}% dziś, ${ch(m.indices.SP500.change1m)} 30d) | WIG20: ${m.indices.WIG20.price.toFixed(0)} (${ch(m.indices.WIG20.change1m)} 30d)`,
-      `  DAX: ${m.indices.DAX.price.toFixed(0)} (${ch(m.indices.DAX.change1m)} 30d) | Nikkei: ${m.indices.Nikkei.price.toFixed(0)} (${ch(m.indices.Nikkei.change1m)} 30d) | FTSE: ${m.indices.FTSE.price.toFixed(0)} (${ch(m.indices.FTSE.change1m)} 30d)`,
-      `  Ropa WTI: $${m.commodities.oil.price.toFixed(1)} (${ch(m.commodities.oil.change1m)} 30d) | Ropa Brent: $${m.commodities.brent.price.toFixed(1)} (${ch(m.commodities.brent.change1m)} 30d) | Złoto: $${m.commodities.gold.price.toFixed(0)} (${ch(m.commodities.gold.change1m)} 30d) | Miedź 30d: ${ch(m.commodities.copper.change1m)} | Gaz 30d: ${ch(m.commodities.gas.change1m)}`,
-      `  EUR/USD: ${m.currencies.EURUSD.price.toFixed(4)} | USD/PLN: ${usdPln.toFixed(2)}`,
-      ...(regimeLine ? [`  Reżim rynkowy: ${regimeLine}`] : [])
-    )
-  }
-
-  // --- News ---
-  if (news.length > 0) {
-    const newsLines = news.map(n => `  [${n.pub_date?.slice(0, 10) ?? '?'}] ${n.source ?? ''}: ${n.title}${n.description ? ' — ' + n.description.slice(0, 120) : ''}`)
-    sections.push('', `=== POWIĄZANE WIADOMOŚCI (${news.length}) ===`, ...newsLines)
-  }
-
-  // --- AI reports ---
-  const portfolioTickers = new Set(assets.map(a => a.ticker))
-  const reportLines: string[] = []
-  for (const r of aiReports) {
-    if (r.ticker === '__PORTFOLIO__') continue
-    const inPortfolio = portfolioTickers.has(r.ticker)
-    const label = inPortfolio ? '(w portfelu)' : '(NIE w portfelu — tylko analiza)'
-    const truncated = r.report_text.length > 2000 ? r.report_text.slice(0, 2000) + '...' : r.report_text
-    reportLines.push(`\n--- Analiza ${r.ticker} ${label} (${r.created_at.slice(0, 10)}) ---\n${truncated}`)
-  }
-  if (reportLines.length > 0) sections.push('', '=== RAPORTY AI (ostatnie analizy) ===', ...reportLines)
-
-  // --- Fundamentals per ticker ---
-  if (fundamentals && fundamentals.size > 0) {
-    const fmtPct = (v: number | null) => v != null ? `${(v * 100).toFixed(1)}%` : 'brak'
-    const fmtMc = (v: number | null) => {
-      if (v == null) return 'brak'
-      if (v >= 1e12) return `${(v / 1e12).toFixed(2)}T`
-      if (v >= 1e9)  return `${(v / 1e9).toFixed(2)}B`
-      if (v >= 1e6)  return `${(v / 1e6).toFixed(2)}M`
-      return v.toFixed(0)
-    }
-    const fundLines: string[] = []
-    for (const [ticker, f] of fundamentals.entries()) {
-      const q = quotes.get(ticker)
-      const lines: string[] = [`${ticker}:`]
-      if (q) lines.push(`  Cena bieżąca: ${q.price.toFixed(2)} ${q.currency} (${q.changePercent >= 0 ? '+' : ''}${q.changePercent.toFixed(2)}% dziś)`)
-      if (f.pe != null || f.forwardPE != null || f.pegRatio != null)
-        lines.push(`  P/E: ${f.pe?.toFixed(2) ?? 'brak'} | Forward P/E: ${f.forwardPE?.toFixed(2) ?? 'brak'} | PEG: ${f.pegRatio?.toFixed(2) ?? 'brak'}`)
-      if (f.eps != null)
-        lines.push(`  EPS: ${f.eps.toFixed(2)} | Dywidenda: ${f.dividendYield != null ? fmtPct(f.dividendYield) : 'brak'}`)
-      if (f.totalRevenue != null)
-        lines.push(`  Przychody: ${fmtMc(f.totalRevenue)} (wzrost: ${fmtPct(f.revenueGrowth)}) | Marża netto: ${fmtPct(f.profitMargins)}`)
-      if (f.totalDebt != null || f.totalCash != null)
-        lines.push(`  Dług: ${fmtMc(f.totalDebt)} | Gotówka: ${fmtMc(f.totalCash)}`)
-      if (f.shortPercentOfFloat != null || f.shortRatio != null)
-        lines.push(`  Short: ${fmtPct(f.shortPercentOfFloat)} float | ratio: ${f.shortRatio?.toFixed(1) ?? 'brak'} dni`)
-      if (f.numberOfAnalysts)
-        lines.push(`  Analitycy: ${f.analystRecommendation?.toUpperCase() ?? 'brak'} | cel: ${f.targetMeanPrice?.toFixed(2) ?? 'brak'} | n=${f.numberOfAnalysts}`)
-      if (f.earningsHistory?.length) {
-        const last = f.earningsHistory[f.earningsHistory.length - 1]
-        const surp = last.surprisePercent != null ? ` surprise ${last.surprisePercent >= 0 ? '+' : ''}${(last.surprisePercent * 100).toFixed(1)}%` : ''
-        lines.push(`  Ostatni EPS: ${last.period} est.${last.epsEstimate ?? '?'} wynik ${last.epsActual ?? '?'}${surp}`)
-      }
-      if (f.earningsTrend?.length) {
-        const t = f.earningsTrend[0]
-        lines.push(`  Prognoza (${t.period}): EPS ~${t.epsEstimate ?? 'brak'}${t.growth != null ? ` wzrost ${t.growth >= 0 ? '+' : ''}${(t.growth * 100).toFixed(1)}%` : ''}`)
-      }
-      if (f.upgradeDowngradeHistory?.length) {
-        const u = f.upgradeDowngradeHistory[0]
-        lines.push(`  Ostatni rating: ${u.date} ${u.firm} ${u.fromGrade ? u.fromGrade + '→' : ''}${u.toGrade}`)
-      }
-      if (f.insiderTransactions?.length) {
-        const t = f.insiderTransactions[0]
-        lines.push(`  Ostatni insider: ${t.date} ${t.name} (${t.relation}): ${t.transactionText}`)
-      }
-      fundLines.push(lines.join('\n'))
-    }
-    sections.push('', '=== DANE FUNDAMENTALNE PER SPÓŁKA ===', ...fundLines)
-  }
-
-  sections.push('', '---', 'Odpowiadaj konkretnie, powołując się na powyższe dane. Nie wymyślaj liczb których nie masz w kontekście. Na końcu KAŻDEJ odpowiedzi dołącz obowiązkowo w osobnym akapicie: "---\\n⚠️ *Informacje generowane przez AI mają charakter wyłącznie informacyjny i nie stanowią porady inwestycyjnej ani rekomendacji w rozumieniu przepisów prawa. Decyzje inwestycyjne podejmuj na własną odpowiedzialność — w razie wątpliwości skonsultuj się z licencjonowanym doradcą finansowym.*"')
-  return sections.join('\n')
+  return values
 }
 
 function createWindow(): void {
@@ -434,6 +186,25 @@ function createWindow(): void {
 
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()
+  })
+
+  // Linki w odpowiedziach AI (źródła z wyszukiwania w internecie) otwieramy w przeglądarce
+  // systemowej. Bez tego kliknięcie podmieniało okno aplikacji na stronę www — bez menu
+  // i przycisku „wstecz" nie było jak wrócić do aplikacji.
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  const openExternal = (url: string) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+  }
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openExternal(url)
+    return { action: 'deny' }
+  })
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const internal = url.startsWith('file://') || (devUrl != null && url.startsWith(devUrl))
+    if (!internal) {
+      event.preventDefault()
+      openExternal(url)
+    }
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
@@ -658,7 +429,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('ai:getConfig', () => {
     const cfg = buildAIConfig(getAllSettings())
     // Klucz API nie opuszcza main process — renderer potrzebuje tylko nazw modeli.
-    return { provider: cfg.provider, models: cfg.models, baseUrl: cfg.baseUrl }
+    return { provider: cfg.provider, models: cfg.models, baseUrl: cfg.baseUrl, webSearch: cfg.webSearch }
   })
 
   // ── news (RSS) + auto-archiwizacja ────────────────────────────────────────
@@ -683,154 +454,18 @@ function registerIpcHandlers(): void {
     const assets = getAllAssets()
     if (assets.length === 0) throw new Error('Portfel jest pusty. Dodaj aktywa, aby korzystać z AI Agent.')
 
-    const question = [...messages].reverse().find(m => m.role === 'user')?.content ?? ''
-
-    // Kursy walut
-    const FX_PAIRS_CHAT: [string, string, number][] = [
-      ['USD', 'USDPLN=X', 4.0], ['EUR', 'EURPLN=X', 4.3],
-      ['CHF', 'CHFPLN=X', 4.5], ['GBP', 'GBPPLN=X', 5.1],
-      ['JPY', 'JPYPLN=X', 0.027], ['NOK', 'NOKPLN=X', 0.37], ['SEK', 'SEKPLN=X', 0.38],
-    ]
-    const chatFxRates = new Map<string, number>([['PLN', 1]])
-    await Promise.all(FX_PAIRS_CHAT.map(async ([cur, ticker, fallback]) => {
-      try {
-        const q = await fetchQuote(ticker)
-        chatFxRates.set(cur, q.price ?? fallback)
-      } catch { chatFxRates.set(cur, fallback) }
-    }))
-    const usdPln = chatFxRates.get('USD') ?? 4.0
-    const eurPln = chatFxRates.get('EUR') ?? 4.3
-    const toPln = (amount: number, currency: string) => amount * (chatFxRates.get(currency) ?? 1)
-
-    // Aktualne kursy aktywów (obligacje pomijamy — brak kwotowań Yahoo Finance)
-    const quoteMap = new Map<string, { price: number; currency: string; changePercent: number }>()
-    await Promise.all(assets.filter(a => a.asset_type !== 'bond').map(async a => {
-      try {
-        const q = await fetchQuote(a.ticker)
-        quoteMap.set(a.ticker, { price: q.price, currency: q.currency, changePercent: q.changePercent })
-      } catch { /* pomiń nieudane */ }
-    }))
-
-    // Wartości bieżące obligacji (obliczane lokalnie z DB)
-    const bondValuesMap = new Map<number, { totalValue: number; bondYearNum: number; currentYearRate: number; maturityDate: string; isMatured: boolean }>()
-    const todayForBonds = new Date().toISOString().split('T')[0]
-    for (const bond of assets.filter(a => a.asset_type === 'bond')) {
-      try {
-        const bv = calculateBondValue(bond, todayForBonds, getCpiForYear, getNbpRateForDate, () => getCachedBondMargin(bond.ticker), getCpiForMonth)
-        bondValuesMap.set(bond.id, bv)
-      } catch { /* PENDING_GUS_DATA lub brak danych */ }
-    }
-
-    // Wybierz tickery do historii cen: wspomniane w pytaniu + TOP 5 wg wartości (bez obligacji)
-    const assetValues = assets
-      .filter(a => a.asset_type !== 'bond')
-      .map(a => {
-        const q = quoteMap.get(a.ticker)
-        const price = q ? toPln(q.price, q.currency) : toPln(a.purchase_price, a.currency)
-        return { ticker: a.ticker, name: a.name, valuePLN: price * a.quantity }
-      })
-      .sort((a, b) => b.valuePLN - a.valuePLN)
-
-    const mentionedTickers = assets
-      .map(a => a.ticker)
-      .filter(t => {
-        const base = t.split('.')[0].replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        return new RegExp(`\\b${base}\\b`, 'i').test(question)
-      })
-    const selectedTickers = [...new Set([...mentionedTickers, ...assetValues.slice(0, 5).map(a => a.ticker)])].slice(0, 5)
-
-    // Historia cen (2y monthly) + dane fundamentalne dla wybranych tickerów
-    const priceHistories = new Map<string, ReturnType<typeof aggregateToMonthly>>()
-    const fundamentalsMap = new Map<string, FundamentalData>()
-    const stockTickers = selectedTickers.filter(t => !assets.find(a => a.ticker === t && a.asset_type === 'bond'))
-    await Promise.all([
-      ...stockTickers.map(async ticker => {
-        try {
-          const candles = await fetchHistory(ticker, '2y')
-          priceHistories.set(ticker, aggregateToMonthly(candles))
-        } catch { /* pomiń */ }
-      }),
-      ...stockTickers.map(async ticker => {
-        try {
-          const f = await fetchFundamentals(ticker)
-          fundamentalsMap.set(ticker, f)
-        } catch { /* pomiń */ }
-      }),
-    ])
-
-    // Wykryj dodatkowe tickery spoza portfela wspomniane w pytaniu
-    const portfolioTickerSet = new Set(assets.map(a => a.ticker))
-    const extraTickers = new Set<string>()
-
-    // 1. Regex: wzorce tickerów pisanych wielkimi literami (np. NVDA, PKN.WA, TSLA)
-    const upperMatches = [...question.matchAll(/\b([A-Z]{2,6}(?:\.[A-Z]{1,4})?)\b/g)].map(m => m[1])
-    for (const t of upperMatches) {
-      if (!portfolioTickerSet.has(t) && !fundamentalsMap.has(t)) extraTickers.add(t)
-    }
-
-    // 2. Wyodrębnij pisane wielką literą słowa jako potencjalne nazwy spółek (np. "Apple", "Microsoft", "Orlen")
-    //    i wyszukaj każde z osobna w Yahoo Finance
-    const IGNORED_WORDS = new Set(['Czy', 'Co', 'Jak', 'Jaka', 'Jakie', 'Jaką', 'Ile', 'Po', 'Na', 'Do', 'Od', 'Ze', 'We', 'To', 'Ten', 'Ta', 'Te', 'Nie', 'Się', 'Jest', 'Są', 'Był', 'Była', 'By', 'Mi', 'Go', 'Jej', 'Jego', 'Ich', 'My', 'Ty', 'Pan', 'Pani', 'Pro', 'Ltd', 'Inc', 'Corp'])
-    const capitalizedWords = [...question.matchAll(/\b([A-ZŁŚŻŹĆĄĘÓ][a-złśżźćąęóńA-ZŁŚŻŹĆĄĘÓ]{2,})\b/g)]
-      .map(m => m[1])
-      .filter(w => !IGNORED_WORDS.has(w))
-    const searchCandidates = [...new Set(capitalizedWords)].slice(0, 3)
-    await Promise.all(searchCandidates.map(async word => {
-      try {
-        const searchRes = await searchTickers(word)
-        for (const r of searchRes.slice(0, 2)) {
-          if (r.ticker && !portfolioTickerSet.has(r.ticker) && !fundamentalsMap.has(r.ticker) && !extraTickers.has(r.ticker)) {
-            extraTickers.add(r.ticker)
-            break
-          }
-        }
-      } catch { /* pomiń */ }
-    }))
-
-    // Fetch fundamentałów + aktualnej ceny dla wykrytych tickerów spoza portfela (max 3)
-    await Promise.all([...extraTickers].slice(0, 3).map(async ticker => {
-      try {
-        const [f, q] = await Promise.all([fetchFundamentals(ticker), fetchQuote(ticker)])
-        fundamentalsMap.set(ticker, f)
-        quoteMap.set(ticker, { price: q.price, currency: q.currency, changePercent: q.changePercent })
-      } catch { /* nieznany ticker — pomiń */ }
-    }))
-
-    // Dane makro
-    let globalMarket: Awaited<ReturnType<typeof fetchGlobalMarketData>> | null = null
-    try { globalMarket = await fetchGlobalMarketData() } catch { /* pomiń */ }
-
-    // Newsy z archiwum (FTS5)
-    const newsQuery = buildNewsQuery(question, assetValues.slice(0, 5))
-    const relevantNews = newsQuery ? searchNews(newsQuery, 15) : []
-
-    // Raporty AI + dane DB
-    const aiReports = getAllReports().slice(0, 10)
-    const transactions = getAllTransactions()
-    const portfolios = getPortfolios()
-    const cashAccounts = getCashAccounts()
-    const cashTransactions = getCashTransactions()
-
-    const chatRegime = globalMarket ? detectMarketRegime(globalMarket) : null
-
-    // Zbuduj system context
-    const systemContext = buildChatSystemContext({
+    // Ten sam builder co w trybie dev (portfolioContext.ts) — różni się tylko źródło danych: SQLite
+    const systemContext = await buildChatContext({
+      messages,
       assets,
-      quotes: quoteMap,
-      portfolios,
-      transactions,
-      cashAccounts,
-      cashTransactions,
-      priceHistories,
-      globalMarket,
-      regime: chatRegime,
-      news: relevantNews,
-      aiReports,
-      usdPln,
-      eurPln,
-      today: new Date().toISOString().split('T')[0],
-      bondValues: bondValuesMap,
-      fundamentals: fundamentalsMap.size > 0 ? fundamentalsMap : undefined,
+      portfolios: toCtxPortfolios(getPortfolios()),
+      transactions: getAllTransactions(),
+      cashAccounts: getCashAccounts(),
+      cashTransactions: getCashTransactions(),
+      reports: getAllReports(),
+      bondValues: bondValuesFor(assets),
+      // FTS5: terminy łączone OR (frazy w cudzysłowie zostają frazami)
+      findNews: terms => (terms.length > 0 ? searchNews(terms.join(' OR '), 15) : []),
     })
 
     // Konserwacja: usuń stare newsy
@@ -878,6 +513,10 @@ function registerIpcHandlers(): void {
     const bondAssets = allAssets.filter(a => a.asset_type === 'bond')
     const assets = allAssets.filter(a => a.asset_type !== 'bond')
 
+    // Konto (portfel + tagi) przy każdej pozycji — bez tego model nie wie, które pozycje są na IKE/IKZE
+    const ctxPortfolios = toCtxPortfolios(getPortfolios())
+    const account = (portfolioId: number | null | undefined) => portfolioLabel(portfolioId, ctxPortfolios)
+
     // Podsumowanie obligacji dla Manager AI
     const todayBonds = new Date().toISOString().split('T')[0]
     let bondTotalPLN = 0
@@ -888,27 +527,17 @@ function registerIpcHandlers(): void {
         const bv = calculateBondValue(a, todayBonds, getCpiForYear, getNbpRateForDate, () => getCachedBondMargin(a.ticker), getCpiForMonth)
         bondTotalPLN += bv.totalValue
         const pnlPLN = bv.totalValue - costBasis
-        bondSummaryLines.push(`- ${a.ticker} (${a.bond_type}, ${a.name}): ${a.quantity} szt., wartość ${bv.totalValue.toFixed(0)} PLN | P&L: ${pnlPLN >= 0 ? '+' : ''}${pnlPLN.toFixed(2)} PLN | Rok ${bv.bondYearNum}, stopa ${(bv.currentYearRate * 100).toFixed(2)}%, zapada ${bv.maturityDate}`)
+        bondSummaryLines.push(`- ${a.ticker} (${a.bond_type}, ${a.name}): ${a.quantity} szt., wartość ${bv.totalValue.toFixed(0)} PLN | P&L: ${pnlPLN >= 0 ? '+' : ''}${pnlPLN.toFixed(2)} PLN | Rok ${bv.bondYearNum}, stopa ${(bv.currentYearRate * 100).toFixed(2)}%, zapada ${bv.maturityDate} | konto: ${account(a.portfolio_id)}`)
       } catch {
         bondTotalPLN += costBasis
-        bondSummaryLines.push(`- ${a.ticker} (${a.bond_type}, ${a.name}): ${a.quantity} szt., nominał ${costBasis} PLN [CPI pending]`)
+        bondSummaryLines.push(`- ${a.ticker} (${a.bond_type}, ${a.name}): ${a.quantity} szt., nominał ${costBasis} PLN [CPI pending] | konto: ${account(a.portfolio_id)}`)
       }
     }
     const bondsSummary = bondSummaryLines.length > 0 ? bondSummaryLines.join('\n') : undefined
 
-    // Pobierz kursy walut — wszystkie wartości będą w PLN dla spójności
-    const FX_PAIRS_AI: [string, string, number][] = [
-      ['USD', 'USDPLN=X', 4.0], ['EUR', 'EURPLN=X', 4.3],
-      ['CHF', 'CHFPLN=X', 4.5], ['GBP', 'GBPPLN=X', 5.1],
-      ['JPY', 'JPYPLN=X', 0.027], ['NOK', 'NOKPLN=X', 0.37], ['SEK', 'SEKPLN=X', 0.38],
-    ]
-    const fxRatesAI = new Map<string, number>([['PLN', 1]])
-    await Promise.all(FX_PAIRS_AI.map(async ([cur, ticker, fallback]) => {
-      try {
-        const q = await fetchQuote(ticker)
-        fxRatesAI.set(cur, q.price ?? fallback)
-      } catch { fxRatesAI.set(cur, fallback) }
-    }))
+    // Kursy walut → PLN (wspólne z czatem: 7 walut + brakujące dociągane, GBp = pensy LSE)
+    const cashAccounts = getCashAccounts()
+    const fxRatesAI = await fetchFxRates([...allAssets.map(a => a.currency), ...cashAccounts.map(c => c.currency)])
     const toPln = (amount: number, currency: string) => amount * (fxRatesAI.get(currency) ?? 1)
 
     const enrichedAssets: Array<{
@@ -921,6 +550,7 @@ function registerIpcHandlers(): void {
       portfolioSharePercent: number
       workerReport: string
       gold_grams: number | null
+      account: string
     }> = []
 
     // Etap Worker: raporty per spółka. Przy modelu lokalnym każdy trwa minuty, więc
@@ -973,6 +603,7 @@ function registerIpcHandlers(): void {
         portfolioSharePercent: 0,
         workerReport: report.report_text,
         gold_grams: asset.gold_grams ?? null,
+        account: account(asset.portfolio_id),
       })
     }
 
@@ -980,7 +611,6 @@ function registerIpcHandlers(): void {
     const stocksCostPLN  = enrichedAssets.reduce((sum, a) => sum + a.quantity * a.purchasePrice, 0)
 
     // Gotówka na kontach
-    const cashAccounts = getCashAccounts()
     const cashTxsForAI = getCashTransactions()
     let cashTotalPLN = 0
     const cashSummaryLines: string[] = []
@@ -993,7 +623,7 @@ function registerIpcHandlers(): void {
       const pnlNote = pnl
         ? ` | P&L: ${pnl.pnl >= 0 ? '+' : ''}${pnl.pnl.toFixed(2)} PLN (${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(2)}%, kurs zakupu: ${pnl.avgRate.toFixed(4)}, obecny: ${currentRatePln.toFixed(4)})`
         : ''
-      cashSummaryLines.push(`- ${acc.currency}: ${acc.balance.toFixed(2)}${plnNote}${pnlNote}`)
+      cashSummaryLines.push(`- ${acc.currency}: ${acc.balance.toFixed(2)}${plnNote}${pnlNote} | konto: ${account(acc.portfolio_id)}`)
     }
     const cashSummary = cashSummaryLines.length > 0 ? cashSummaryLines.join('\n') : undefined
 
@@ -1004,19 +634,15 @@ function registerIpcHandlers(): void {
       a.portfolioSharePercent = (a.quantity * a.currentPrice / totalValuePLN) * 100
     })
 
-    const portfoliosList = getPortfolios()
     stageLabel = 'Analiza całego portfela'
     const reportText = await analyzePortfolio({
       cfg,
       opts,
       assets: enrichedAssets,
       totalValuePLN,
-      totalPnlPercent: totalCostPLN > 0 ? ((totalValuePLN - totalCostPLN) / totalCostPLN) * 100 : 0,
-      portfolios: portfoliosList.map(p => ({
-        id: p.id,
-        name: p.name,
-        tags: p.tags ? JSON.parse(p.tags) : [],
-      })),
+      // P&L aktywów inwestycyjnych (akcje + obligacje) — gotówka nie jest zyskiem
+      totalPnlPercent: totalCostPLN > 0 ? ((stocksValuePLN + bondTotalPLN - totalCostPLN) / totalCostPLN) * 100 : 0,
+      portfolios: ctxPortfolios,
       bondsSummary,
       cashSummary,
     })
@@ -1060,7 +686,8 @@ function registerIpcHandlers(): void {
                 if (teCpi !== null) upsertMonthlyCpi(yr, mo, teCpi, 'tradingeconomics')
               }
             }
-            attempts++
+            // Liczymy tylko nieudane próby — starsza obligacja potrzebuje CPI z wielu lat
+            if (getCpiForMonth(yr, mo) === null) attempts++
           } else {
             results.push({ id, error: msg }); break
           }
@@ -1083,18 +710,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('bonds:fetchYear1Rate', async (_event, ticker: string) => {
     const t = ticker.toUpperCase()
-    const cachedRate = getCachedBondRate(t)
-    const cachedMargin = getCachedBondMargin(t)
-
-    // Dla obligacji indeksowanych inflacją wymagamy też marży w cache
-    const needsMargin = /^(COI|EDO|ROS|ROD)/.test(t)
-    if (cachedRate !== null && (!needsMargin || cachedMargin !== null)) return cachedRate
-
-    // Pobierz z obligacjeskarbowe.pl (rate + margin zawsze razem)
+    // Zawsze najpierw źródło (rate + margin razem); cache tylko gdy strona MF nie odpowiada
     const { year1Rate, margin } = await fetchBondYear1Rate(t)
     if (year1Rate !== null) cacheBondRate(t, year1Rate)
     if (margin !== null) cacheBondMargin(t, margin)
-    return cachedRate ?? year1Rate
+    return year1Rate ?? getCachedBondRate(t)
   })
 
   // ─── Doradca dywidendowy ──────────────────────────────────────────────────
@@ -1174,25 +794,27 @@ function registerIpcHandlers(): void {
       throw new Error('Brak spółek do analizy dla tych ustawień.')
     }
 
-    const portfolioTickers = getAllAssets().map(a => a.ticker)
+    const allAssets = getAllAssets()
+    const portfolioTickers = allAssets.map(a => a.ticker)
+    const cashAccounts = getCashAccounts()
     const dataDate = getDividendCacheAge(exchange)?.slice(0, 10) ?? new Date().toISOString().slice(0, 10)
 
-    // Kursy walut notowań → PLN, żeby model mógł przeliczyć budżet podany w złotówkach
-    const fxRates: Record<string, number> = { PLN: 1 }
-    const FX_TICKERS_ADVISOR: Record<string, string> = {
-      USD: 'USDPLN=X', EUR: 'EURPLN=X', GBP: 'GBPPLN=X',
-      CHF: 'CHFPLN=X', JPY: 'JPYPLN=X', GBp: 'GBPPLN=X',
-    }
-    const neededCurrencies = [...new Set(profiles.map(p => p.currency))].filter(c => c !== 'PLN')
-    await Promise.all(neededCurrencies.map(async cur => {
-      const fxTicker = FX_TICKERS_ADVISOR[cur]
-      if (!fxTicker) return
-      try {
-        const q = await fetchQuote(fxTicker)
-        // LSE kwotuje w pensach (GBp) — 1 GBp = 1/100 GBP
-        fxRates[cur] = cur === 'GBp' ? q.price / 100 : q.price
-      } catch { /* brak kursu — model dostanie listę bez tej waluty */ }
-    }))
+    // Kursy walut → PLN: notowania kandydatów (przeliczenie budżetu) + waluty portfela (jego wycena).
+    // fetchFxRates dopisuje też GBp — LSE kwotuje w pensach (1 GBp = 1/100 GBP).
+    const fx = await fetchFxRates([
+      ...profiles.map(p => p.currency),
+      ...allAssets.map(a => a.currency),
+      ...cashAccounts.map(c => c.currency),
+    ])
+
+    // Aktualny portfel: pozycje z udziałami, konta (IKE/IKZE), gotówka, struktura
+    const portfolioSection = await describePortfolioForAdvisor({
+      assets: allAssets,
+      portfolios: toCtxPortfolios(getPortfolios()),
+      cashAccounts,
+      bondValues: bondValuesFor(allAssets),
+      fx,
+    })
 
     const { system, user } = buildAdvisorPrompt({
       userQuery: query,
@@ -1200,7 +822,10 @@ function registerIpcHandlers(): void {
       exchangeLabel: label,
       portfolioTickers,
       dataDate,
-      fxRates,
+      fxRates: Object.fromEntries(fx),
+      webSearch: isWebSearchActive(cfg, 'advisor'),
+      portfolioSection,
+      manualSelection: !!(tickers && tickers.length > 0),
     })
 
     const { opts, release } = makeCallOptions(event, requestId, 'advisor', () => `Doradca — ${label}`)
@@ -1330,15 +955,22 @@ app.whenReady().then(() => {
     .filter(a => a.asset_type === 'bond' && a.bond_maturity_date != null && a.bond_maturity_date <= today)
     .forEach(a => deleteAsset(a.id))
 
-  // Pobierz brakujące marże dla obligacji indeksowanych inflacją (np. po upgradezie)
-  const INFLATION_TYPES = new Set(['COI', 'EDO', 'ROS', 'ROD'])
-  getAllAssets()
-    .filter(a => a.asset_type === 'bond' && INFLATION_TYPES.has(a.bond_type ?? '') && getCachedBondMargin(a.ticker) === null)
-    .forEach(bond => {
-      fetchBondYear1Rate(bond.ticker)
-        .then(({ margin }) => { if (margin !== null) cacheBondMargin(bond.ticker, margin) })
-        .catch(() => {})
-    })
+  // Odśwież marże posiadanych obligacji — także już zapisane, bo mogły pochodzić z błędnego odczytu
+  // strony MF (patrz komentarz przy fetchBondYear1Rate w bonds.ts)
+  const bonds = getAllAssets().filter(a => a.asset_type === 'bond')
+  for (const ticker of new Set(bonds.map(b => b.ticker))) {
+    fetchBondYear1Rate(ticker)
+      .then(({ year1Rate, margin }) => {
+        if (margin !== null) cacheBondMargin(ticker, margin)
+        // 14,5% to stopa kredytu PKO BP wzięta za oprocentowanie obligacji — żadna emisja jej nie miała
+        if (year1Rate !== null) {
+          bonds
+            .filter(b => b.ticker === ticker && b.bond_year1_rate === 14.5)
+            .forEach(b => updateAsset(b.id, { bond_year1_rate: year1Rate }))
+        }
+      })
+      .catch(() => {})
+  }
 
   app.on('activate', function () {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

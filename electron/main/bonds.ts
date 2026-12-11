@@ -49,16 +49,17 @@ function daysBetween(from: string, to: string): number {
   return Math.floor((Date.parse(to) - Date.parse(from)) / msPerDay)
 }
 
-function addYears(dateStr: string, years: number): string {
-  const d = new Date(dateStr)
-  d.setFullYear(d.getFullYear() + years)
-  return d.toISOString().split('T')[0]
+// Wyłącznie UTC: przy setMonth() na czasie lokalnym zmiana czasu zimowy/letni cofała w Polsce datę
+// o dzień. Dzień, którego nie ma w miesiącu docelowym, przycinamy do ostatniego (31.01 → 28.02),
+// tak jak w wykazie okresów odsetkowych w liście emisyjnym.
+function addMonths(dateStr: string, months: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number)
+  const lastDay = new Date(Date.UTC(y, m + months, 0)).getUTCDate()
+  return new Date(Date.UTC(y, m - 1 + months, Math.min(d, lastDay))).toISOString().split('T')[0]
 }
 
-function addMonths(dateStr: string, months: number): string {
-  const d = new Date(dateStr)
-  d.setMonth(d.getMonth() + months)
-  return d.toISOString().split('T')[0]
+function addYears(dateStr: string, years: number): string {
+  return addMonths(dateStr, years * 12)
 }
 
 // Rzeczywista liczba dni w roku obligacyjnym (365 lub 366 dla roku przestępnego)
@@ -66,16 +67,16 @@ function daysInBondYear(periodStart: string, periodEnd: string): number {
   return daysBetween(periodStart, periodEnd)
 }
 
-// Liczba dni w roku kalendarzowym zawierającym podaną datę (dla modelu miesięcznego)
-function daysInYear(dateStr: string): number {
-  const year = new Date(dateStr).getFullYear()
-  return ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0) ? 366 : 365
+function round2(value: number): number {
+  return Math.round(value * 100 + 1e-7) / 100
 }
 
 // ─── Stopy procentowe per typ/rok ─────────────────────────────────────────────
 
 // Domyślne marże per typ — używane jako fallback gdy brak danych z DB
 const DEFAULT_MARGINS: Partial<Record<BondType, number>> = {
+  ROR: 0,
+  DOR: 0.15,
   COI: 1.5,
   EDO: 1.75,
   ROS: 2.0,
@@ -85,11 +86,7 @@ const DEFAULT_MARGINS: Partial<Record<BondType, number>> = {
 // Miesiąc referencyjny CPI: 2 miesiące przed początkiem okresu odsetkowego
 // np. rok 2 startuje w marcu → referencja = styczeń (ogłoszony przez GUS w lutym)
 function getCpiReferenceMonth(purchaseDate: string, yearNum: number): { year: number; month: number } {
-  const anniversary = addYears(purchaseDate, yearNum - 1)
-  const d = new Date(anniversary)
-  let month = d.getMonth() + 1 - 2  // 2 miesiące wstecz
-  let year = d.getFullYear()
-  if (month <= 0) { month += 12; year -= 1 }
+  const [year, month] = addMonths(purchaseDate, (yearNum - 1) * 12 - 2).split('-').map(Number)
   return { year, month }
 }
 
@@ -98,8 +95,6 @@ function getRateForYear(
   yearNum: number,
   purchaseDate: string,
   year1Rate: number,  // w %, np. 6.25
-  lookupCpi: (year: number) => number | null,
-  lookupNbpRate: (date: string) => number | null,
   lookupMargin?: () => number | null,  // marża z DB per ticker
   lookupMonthlyCpi?: (year: number, month: number) => number | null,  // miesięczne CPI GUS
 ): number {
@@ -109,12 +104,6 @@ function getRateForYear(
     case 'OTS':
     case 'TOS':
       return year1Rate / 100
-
-    case 'ROR':
-    case 'DOR': {
-      const nbpRate = lookupNbpRate(purchaseDate)
-      return (nbpRate ?? year1Rate) / 100
-    }
 
     case 'COI':
     case 'EDO':
@@ -127,7 +116,7 @@ function getRateForYear(
         throw new Error(`PENDING_GUS_DATA:${refYear}-${String(refMonth).padStart(2, '0')}`)
       }
       const margin = lookupMargin?.() ?? DEFAULT_MARGINS[bondType] ?? 1.75
-      return (monthlyCpi + margin) / 100
+      return (Math.max(monthlyCpi, 0) + margin) / 100  // ujemna inflacja liczy się jako 0%
     }
 
     default:
@@ -136,7 +125,8 @@ function getRateForYear(
 }
 
 // ─── Model 1: Kapitalizacja roczna (OTS, TOS, EDO, ROS, ROD) ─────────────────
-// Odsetki każdego roku powiększają bazę dla kolejnego roku (procent składany).
+// Wzór z listu emisyjnego: N × (1+r1) × … × (1+rk × a/ACT), zaokrąglenie do grosza dopiero na końcu.
+// Zapadła obligacja zachowuje wartość z dnia wykupu.
 
 function calculateCapitalizing(
   asset: BondAssetData,
@@ -145,51 +135,33 @@ function calculateCapitalizing(
 ): BondValueResult {
   const purchaseDate = asset.purchase_date!
   const maturityDate = asset.bond_maturity_date!
+  const isMatured = today >= maturityDate
+  const valueDate = isMatured ? maturityDate : today
 
-  if (today >= maturityDate) {
-    const parsed = parseBondTicker(asset.ticker)
-    const totalYears = parsed ? Math.round(daysBetween(purchaseDate, maturityDate) / 365) : 1
-    let baseValue = FACE_VALUE
-    for (let y = 1; y <= totalYears; y++) {
-      baseValue = Math.round((baseValue + baseValue * getRate(y)) * 100) / 100
-    }
-    return {
-      currentValuePerBond: baseValue,
-      totalValue: baseValue * asset.quantity,
-      baseValue,
-      accruedInterest: 0,
-      bondYearNum: totalYears,
-      currentYearRate: getRate(totalYears),
-      maturityDate,
-      isMatured: true,
-    }
-  }
+  let fullYears = 0
+  while (addYears(purchaseDate, fullYears + 1) <= valueDate) fullYears++
 
-  // Znajdź aktualny rok obligacji używając rzeczywistych rocznic (poprawne dla lat przestępnych)
-  let bondYearNum = 1
-  while (today >= addYears(purchaseDate, bondYearNum)) bondYearNum++
+  let capital = FACE_VALUE
+  for (let y = 1; y <= fullYears; y++) capital *= 1 + getRate(y)
 
-  let baseValue = FACE_VALUE
-  for (let y = 1; y < bondYearNum; y++) {
-    baseValue = Math.round((baseValue + baseValue * getRate(y)) * 100) / 100
-  }
-
-  const anniversaryStart = addYears(purchaseDate, bondYearNum - 1)
-  const anniversaryEnd = addYears(purchaseDate, bondYearNum)
-  const daysInCurrentYear = daysBetween(anniversaryStart, today)
-  const bondYearDays = daysInBondYear(anniversaryStart, anniversaryEnd)
+  const yearStart = addYears(purchaseDate, fullYears)
+  const daysElapsed = daysBetween(yearStart, valueDate)
+  const bondYearNum = isMatured && daysElapsed === 0 ? fullYears : fullYears + 1
   const currentYearRate = getRate(bondYearNum)
-  const accruedInterest = Math.round(baseValue * currentYearRate * (daysInCurrentYear / bondYearDays) * 100) / 100
+  const yearFraction = daysElapsed / daysInBondYear(yearStart, addYears(purchaseDate, fullYears + 1))
+
+  const baseValue = round2(capital)
+  const currentValuePerBond = round2(capital * (1 + currentYearRate * yearFraction))
 
   return {
-    currentValuePerBond: baseValue + accruedInterest,
-    totalValue: (baseValue + accruedInterest) * asset.quantity,
+    currentValuePerBond,
+    totalValue: currentValuePerBond * asset.quantity,
     baseValue,
-    accruedInterest,
+    accruedInterest: round2(currentValuePerBond - baseValue),
     bondYearNum,
     currentYearRate,
     maturityDate,
-    isMatured: false,
+    isMatured,
   }
 }
 
@@ -256,77 +228,70 @@ function calculateCouponAnnual(
 }
 
 // ─── Model 3: Kupon miesięczny bez kapitalizacji (ROR, DOR) ──────────────────
-// Baza = zawsze 100 PLN. Okresy miesięczne. Stopa NBP obowiązująca na start miesiąca.
-// Wzór per miesiąc: round(100 * nbpRate/100 * daysInPeriod/365, 2)
+// Baza = zawsze 100 PLN. Zasady z listu emisyjnego:
+//   - stopa 1. okresu jest podana w liście; kolejne = stopa referencyjna NBP (min. 0%) + marża
+//   - odsetki okresu: N × r × a / (D × 12), czyli pełny miesiąc to zawsze 1/12 stopy rocznej
+
+// Stopa NBP z 10. dnia roboczego przed pierwszym dniem miesiąca, w którym zaczyna się okres.
+// Wypada w 2. połowie poprzedniego miesiąca, więc liczą się tylko święta z tego okna. Ruchome
+// (Wielkanoc, Boże Ciało) pomijamy — mogą przesunąć datę o dzień, a NBP zmienia stopy na początku miesiąca.
+const FIXED_HOLIDAYS = new Set(['08-15', '12-24', '12-25', '12-26'])
+
+function nbpFixingDate(periodStart: string): string {
+  const d = new Date(`${periodStart.slice(0, 7)}-01T00:00:00Z`)
+  for (let workingDays = 0; workingDays < 10;) {
+    d.setUTCDate(d.getUTCDate() - 1)
+    const weekend = d.getUTCDay() === 0 || d.getUTCDay() === 6
+    if (!weekend && !FIXED_HOLIDAYS.has(d.toISOString().slice(5, 10))) workingDays++
+  }
+  return d.toISOString().split('T')[0]
+}
 
 function calculateCouponMonthly(
   asset: BondAssetData,
   today: string,
   lookupNbpRate: (date: string) => number | null,
+  lookupMargin?: () => number | null,
 ): BondValueResult {
   const purchaseDate = asset.purchase_date!
   const maturityDate = asset.bond_maturity_date!
-  const year1Rate = asset.bond_year1_rate!
+  const firstRate = asset.bond_year1_rate!
+  const margin = lookupMargin?.() ?? DEFAULT_MARGINS[asset.bond_type as BondType] ?? 0
+  const isMatured = today >= maturityDate
+  const valueDate = isMatured ? maturityDate : today
 
-  // Znajdź ile miesięcznych okresów zostało zakończonych
+  // Stopa roczna w % dla okresu o numerze `month` (0 = pierwszy)
+  const rateFor = (month: number): number => {
+    if (month === 0) return firstRate
+    const nbpRate = lookupNbpRate(nbpFixingDate(addMonths(purchaseDate, month)))
+    return nbpRate === null ? firstRate : Math.max(nbpRate, 0) + margin
+  }
+
   let completedMonths = 0
-  while (addMonths(purchaseDate, completedMonths + 1) <= today &&
-         addMonths(purchaseDate, completedMonths + 1) <= maturityDate) {
+  let paidCoupons = 0
+  while (addMonths(purchaseDate, completedMonths + 1) <= valueDate) {
+    paidCoupons += round2(FACE_VALUE * rateFor(completedMonths) / 100 / 12)
     completedMonths++
   }
 
-  const isMatured = today >= maturityDate
+  const periodStart = addMonths(purchaseDate, completedMonths)
+  const daysElapsed = daysBetween(periodStart, valueDate)
+  const daysInPeriod = daysBetween(periodStart, addMonths(purchaseDate, completedMonths + 1))
+  const period = isMatured && daysElapsed === 0 ? completedMonths - 1 : completedMonths
+  const currentRate = rateFor(period)
+  const accruedInterest = round2(FACE_VALUE * currentRate / 100 / 12 * (daysElapsed / daysInPeriod))
 
-  // Funkcja pomocnicza: kupon za jeden miesiąc
-  const monthCoupon = (monthIndex: number): number => {
-    const periodStart = addMonths(purchaseDate, monthIndex)
-    const periodEnd = addMonths(purchaseDate, monthIndex + 1)
-    const daysInPeriod = daysBetween(periodStart, periodEnd)
-    const nbpRate = lookupNbpRate(periodStart) ?? year1Rate
-    return Math.round(FACE_VALUE * (nbpRate / 100) * (daysInPeriod / daysInYear(periodStart)) * 100) / 100
-  }
-
-  if (isMatured) {
-    // Policz wszystkie miesiące do zapadalności
-    let totalMonths = 0
-    while (addMonths(purchaseDate, totalMonths + 1) <= maturityDate) totalMonths++
-    let paidCoupons = 0
-    for (let m = 0; m < totalMonths; m++) paidCoupons += monthCoupon(m)
-    const finalValue = FACE_VALUE + paidCoupons
-    const lastPeriodStart = addMonths(purchaseDate, totalMonths - 1)
-    const lastNbpRate = lookupNbpRate(lastPeriodStart) ?? year1Rate
-    return {
-      currentValuePerBond: finalValue,
-      totalValue: finalValue * asset.quantity,
-      baseValue: FACE_VALUE + paidCoupons,
-      accruedInterest: 0,
-      bondYearNum: totalMonths,
-      currentYearRate: lastNbpRate / 100,
-      maturityDate,
-      isMatured: true,
-    }
-  }
-
-  // Suma wypłaconych kuponów z zakończonych miesięcy
-  let paidCoupons = 0
-  for (let m = 0; m < completedMonths; m++) paidCoupons += monthCoupon(m)
-
-  // Narosłe odsetki w bieżącym (niepełnym) miesiącu
-  const currentMonthStart = addMonths(purchaseDate, completedMonths)
-  const daysInCurrentPeriod = daysBetween(currentMonthStart, today)
-  const currentNbpRate = lookupNbpRate(currentMonthStart) ?? year1Rate
-  const accruedInterest = Math.round(FACE_VALUE * (currentNbpRate / 100) * (daysInCurrentPeriod / daysInYear(currentMonthStart)) * 100) / 100
-
-  const baseValue = FACE_VALUE + paidCoupons
+  const baseValue = round2(FACE_VALUE + paidCoupons)
+  const currentValuePerBond = round2(baseValue + accruedInterest)
   return {
-    currentValuePerBond: baseValue + accruedInterest,
-    totalValue: (baseValue + accruedInterest) * asset.quantity,
+    currentValuePerBond,
+    totalValue: currentValuePerBond * asset.quantity,
     baseValue,
     accruedInterest,
-    bondYearNum: completedMonths + 1,  // bieżący miesiąc
-    currentYearRate: currentNbpRate / 100,
+    bondYearNum: period + 1,  // numer miesiąca
+    currentYearRate: currentRate / 100,
     maturityDate,
-    isMatured: false,
+    isMatured,
   }
 }
 
@@ -350,25 +315,51 @@ export function calculateBondValue(
 
   // Model 3: miesięczny kupon bez kapitalizacji
   if (bondType === 'ROR' || bondType === 'DOR') {
-    return calculateCouponMonthly(asset, today, lookupNbpRate)
+    return calculateCouponMonthly(asset, today, lookupNbpRate, lookupMargin)
   }
 
   // Model 2: roczny kupon bez kapitalizacji
   if (bondType === 'COI') {
-    const getRate = (y: number) => getRateForYear(bondType, y, purchaseDate, year1Rate, lookupCpi, lookupNbpRate, lookupMargin, lookupMonthlyCpi)
+    const getRate = (y: number) => getRateForYear(bondType, y, purchaseDate, year1Rate, lookupMargin, lookupMonthlyCpi)
     return calculateCouponAnnual(asset, today, getRate)
   }
 
   // Model 1: kapitalizacja roczna (OTS, TOS, EDO, ROS, ROD)
-  const getRate = (y: number) => getRateForYear(bondType, y, purchaseDate, year1Rate, lookupCpi, lookupNbpRate, lookupMargin, lookupMonthlyCpi)
+  const getRate = (y: number) => getRateForYear(bondType, y, purchaseDate, year1Rate, lookupMargin, lookupMonthlyCpi)
   return calculateCapitalizing(asset, today, getRate)
 }
 
-// ─── Pobieranie oprocentowania roku 1 z obligacjeskarbowe.pl ──────────────────
+// ─── Pobieranie stron z krótkim cache ────────────────────────────────────────
+// Kilka obligacji korzysta z tych samych stron (mapa serwisu MF, plik CSV z GUS), więc udane
+// odpowiedzi trzymamy godzinę. Timeout jest konieczny: formularz blokuje pole na czas pobierania.
+
+const PAGE_TTL_MS = 60 * 60 * 1000
+const pageCache = new Map<string, { at: number; body: Promise<string | null> }>()
+
+function fetchPage(url: string): Promise<string | null> {
+  const hit = pageCache.get(url)
+  if (hit && Date.now() - hit.at < PAGE_TTL_MS) return hit.body
+  const body = fetch(url, { signal: AbortSignal.timeout(15000) })
+    .then(r => (r.ok ? r.text() : null))
+    .catch(() => null)
+    .then(text => {
+      if (text === null) pageCache.delete(url)
+      return text
+    })
+  pageCache.set(url, { at: Date.now(), body })
+  return body
+}
+
+// ─── Pobieranie oprocentowania roku 1 i marży z obligacjeskarbowe.pl ─────────
+// Od przebudowy serwisu (2026-12) nie ma osobnych stron per seria. Stare adresy dają 404 albo
+// przekierowują na ogólną stronę, w której kodzie siedzą parametry KREDYTÓW PKO BP („14,50%",
+// „marża 1,91%"). Dlatego wartość przyjmujemy tylko z fragmentu tekstu opisującego konkretną serię.
+
+const MF_URL = 'https://www.obligacjeskarbowe.pl'
 
 const BOND_TYPE_SLUGS: Record<BondType, string> = {
   OTS: 'obligacje-3-miesieczne-ots',
-  ROR: 'obligacje-roczne-ror',
+  ROR: 'obligacje-1-roczne-ror',
   DOR: 'obligacje-2-letnie-dor',
   TOS: 'obligacje-3-letnie-tos',
   COI: 'obligacje-4-letnie-coi',
@@ -377,36 +368,90 @@ const BOND_TYPE_SLUGS: Record<BondType, string> = {
   ROD: 'obligacje-12-letnie-rod',
 }
 
+const BOND_PERIOD_MONTHS: Record<BondType, number> = {
+  OTS: 3, ROR: 12, DOR: 24, TOS: 36, COI: 48, ROS: 72, EDO: 120, ROD: 144,
+}
+
+// Nazwy miesięcy tak, jak występują w adresach komunikatów MF
+const MONTH_SLUGS = [
+  'stycznia', 'lutego', 'marca', 'kwietnia', 'maja', 'czerwca',
+  'lipca', 'sierpnia', 'wrzesnia', 'pazdziernika', 'listopada', 'grudnia',
+]
+
 export interface BondPageData {
   year1Rate: number | null   // oprocentowanie roku 1 w %
   margin: number | null      // marża inflacyjna dla lat 2+ w %
 }
 
-export async function fetchBondYear1Rate(ticker: string): Promise<BondPageData> {
-  const parsed = parseBondTicker(ticker.toUpperCase())
-  if (!parsed) return { year1Rate: null, margin: null }
+const NO_TERMS: BondPageData = { year1Rate: null, margin: null }
 
-  const slug = BOND_TYPE_SLUGS[parsed.bondType]
-  const url = `https://www.obligacjeskarbowe.pl/oferta-obligacji/${slug}/${ticker.toLowerCase()}/`
+// Emisje z VIII 2022 i V 2024: w nowym serwisie pod adresem komunikatu jest inna treść i stawek nie ma
+// nigdzie w HTML. Wartości z listów emisyjnych (PDF) — warunki emisji są niezmienne.
+// Tylko serie jeszcze niewykupione.
+const TERMS_MISSING_ONLINE: Record<string, BondPageData> = {
+  EDO0832: { year1Rate: 6.75, margin: 1.25 },
+  ROS0828: { year1Rate: 6.70, margin: 1.50 },
+  ROD0834: { year1Rate: 7.00, margin: 1.75 },
+  TOS0527: { year1Rate: 6.40, margin: null },
+  COI0528: { year1Rate: 6.55, margin: 1.25 },
+  EDO0534: { year1Rate: 6.80, margin: 1.50 },
+  ROS0530: { year1Rate: 6.75, margin: 1.75 },
+  ROD0536: { year1Rate: 7.05, margin: 2.00 },
+}
 
-  try {
-    const response = await fetch(url)
-    if (!response.ok) return { year1Rate: null, margin: null }
+function percentAfter(text: string, prefix: string): number | null {
+  const m = text.match(new RegExp(`${prefix}(\\d+)\\s*(?:[,.]\\s*(\\d+)\\s*)?%`, 'i'))
+  return m ? parseFloat(`${m[1]}.${m[2] ?? '0'}`) : null
+}
 
-    const html = await response.text()
-
-    // Oprocentowanie roku 1: "6,55% w pierwszym rocznym okresie odsetkowym"
-    const rateMatch = html.match(/Oprocentowanie[^%]*?([\d]+[,.][\d]+)\s*%/)
-    const year1Rate = rateMatch ? parseFloat(rateMatch[1].replace(',', '.')) : null
-
-    // Marża inflacyjna: "marża 2,00% + inflacja" lub "marża 1,75% + inflacja"
-    const marginMatch = html.match(/mar[żz]a\s+([\d]+[,.][\d]+)\s*%/)
-    const margin = marginMatch ? parseFloat(marginMatch[1].replace(',', '.')) : null
-
-    return { year1Rate, margin }
-  } catch {
-    return { year1Rate: null, margin: null }
+/** Wyciąga warunki serii z tekstu strony: od wystąpienia tickera do następnego tickera. */
+export function parseBondTerms(html: string, ticker: string): BondPageData {
+  const text = html
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<\/?(?:strong|b|em|i|u|span|a|font)\b[^>]*>/gi, '')  // formatowanie bywa w środku liczby lub tickera
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|\s+/g, ' ')
+  const parts = text.split(/([A-Z]{3}\d{4})(?!\d)/)  // [tekst, ticker, tekst, ticker, tekst…]
+  for (let i = 1; i < parts.length; i += 2) {
+    if (parts[i] !== ticker) continue
+    const section = parts[i + 1].slice(0, 600)
+    const rate = percentAfter(section, 'oprocentowanie[^%]*?')
+    // null = sama wzmianka o serii (np. lista w nagłówku); >15% = błędny odczyt, lepiej wpisać ręcznie
+    if (rate === null || rate > 15) continue
+    return { year1Rate: rate, margin: percentAfter(section, 'marż[aęy]\\s+(?:w wysokości\\s+)?') }
   }
+  return NO_TERMS
+}
+
+export async function fetchBondYear1Rate(ticker: string): Promise<BondPageData> {
+  const t = ticker.toUpperCase()
+  const parsed = parseBondTicker(t)
+  if (!parsed) return NO_TERMS
+  if (TERMS_MISSING_ONLINE[t]) return TERMS_MISSING_ONLINE[t]
+
+  const hasMargin = parsed.bondType !== 'OTS' && parsed.bondType !== 'TOS'
+  let terms = NO_TERMS
+  const readTerms = (html: string | null): boolean => {
+    const found = html ? parseBondTerms(html, t) : NO_TERMS
+    if (found.year1Rate !== null) terms = { year1Rate: found.year1Rate, margin: found.margin ?? terms.margin }
+    return terms.year1Rate !== null && (terms.margin !== null || !hasMargin)
+  }
+
+  // 1. Strona oferty — seria będąca teraz w sprzedaży (dla ROR/DOR bez marży)
+  if (readTerms(await fetchPage(`${MF_URL}/oferta/${BOND_TYPE_SLUGS[parsed.bondType]}`))) return terms
+
+  // 2. Komunikat „Z dniem 1 … rozpoczyna się sprzedaż obligacji" z miesiąca emisji (od 2021 r.).
+  //    Sprawdzamy też miesiąc wcześniej: serie z września 2022 MF opisał pod adresem sierpniowym.
+  const sitemap = await fetchPage(`${MF_URL}/sitemap.xml`)
+  const urls = [...(sitemap ?? '').matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1])
+  const emission = parsed.maturityYear * 12 + (parsed.maturityMonth - 1) - BOND_PERIOD_MONTHS[parsed.bondType]
+  for (const idx of [emission, emission - 1]) {
+    const slug = `${MF_URL}/aktualnosci/z-dniem-1-${MONTH_SLUGS[idx % 12]}-${Math.floor(idx / 12)}`
+    for (const url of urls.filter(u => u.startsWith(slug))) {
+      if (readTerms(await fetchPage(url))) return terms
+    }
+  }
+  return terms
 }
 
 // ─── Synchronizacja CPI z GUS BDL ────────────────────────────────────────────
@@ -441,6 +486,64 @@ export async function fetchGusAnnualCpi(): Promise<Array<{ year: number; value: 
 //          wartosc: 102.90000 → 2.90% (odejmujemy 100)
 
 export async function fetchGusMonthCpi(year: number, month: number): Promise<number | null> {
+  if (month === 1) {
+    const first = announcedCpi(year, month) ?? (await fetchGusJanuaryCpi(year))
+    if (first !== null) return first
+  }
+  // API SDP nie wystawia danych za 2026 (404) — wtedy ten sam wskaźnik z pliku CSV GUS
+  return (await fetchGusSdpMonthCpi(year, month)) ?? (await fetchGusCsvMonthCpi(year, month))
+}
+
+// Plik „Miesięczne wskaźniki cen towarów i usług konsumpcyjnych od 1982 roku". Nazwa pliku zmienia
+// się przy każdej publikacji, więc link bierzemy ze strony. Kodowanie windows-1250 — porównujemy
+// tylko fragmenty ASCII.
+const GUS_CPI_PAGE = 'https://stat.gov.pl/obszary-tematyczne/ceny-handel/wskazniki-cen/wskazniki-cen-towarow-i-uslug-konsumpcyjnych-pot-inflacja-/miesieczne-wskazniki-cen-towarow-i-uslug-konsumpcyjnych-od-1982-roku/'
+
+async function fetchGusCsvMonthCpi(year: number, month: number): Promise<number | null> {
+  const href = (await fetchPage(GUS_CPI_PAGE))?.match(/href="([^"]+od_1982_roku[^"]*\.csv)"/)?.[1]
+  if (!href) return null
+  const csv = await fetchPage(new URL(href, GUS_CPI_PAGE).href)
+  for (const line of (csv ?? '').split('\n')) {
+    const [, , kind, y, m, value] = line.split(';')
+    if (!kind?.startsWith('Analogiczny miesi') || Number(y) !== year || Number(m) !== month) continue
+    const index = parseFloat((value ?? '').replace(',', '.'))
+    return isNaN(index) ? null : Math.round((index - 100) * 100) / 100
+  }
+  return null
+}
+
+// CPI za styczeń GUS rewiduje w marcu (nowe wagi koszyka), ale MF stosuje do obligacji wartość
+// ogłoszoną w lutym i już jej nie zmienia — z wartością zrewidowaną obligacje z rocznicą w marcu
+// mają stopę błędną nawet o 0,6 p.p. Poniżej lata już minione (z tabel odsetkowych MF: stopa − marża);
+// stałe, bo w bazie użytkownika może siedzieć wartość zrewidowana. Kolejne lata: fetchGusJanuaryCpi().
+const ANNOUNCED_JANUARY_CPI: Record<number, number> = { 2022: 9.2, 2023: 17.2, 2024: 3.9, 2025: 5.3, 2026: 2.2 }
+
+export function announcedCpi(year: number, month: number): number | null {
+  return month === 1 ? ANNOUNCED_JANUARY_CPI[year] ?? null : null
+}
+
+// Komunikat GUS „… w styczniu RRRR r. (dane wstępne)" zostaje na stronie z pierwotną wartością.
+// Link jest w archiwum na stronie najnowszego komunikatu (albo to on sam, gdy jest luty).
+const GUS_CPI_LIST = 'https://stat.gov.pl/obszary-tematyczne/ceny-handel/wskazniki-cen/'
+
+async function fetchGusJanuaryCpi(year: number): Promise<number | null> {
+  const releases = (html: string | null) =>
+    [...(html ?? '').matchAll(/href="([^"]*konsumpcyjnych-w-[a-z]+-\d{4}-[^"?#]*,2,(\d+)\.html)/g)]
+      .map(m => ({ url: new URL(m[1], GUS_CPI_LIST).href, no: Number(m[2]) }))
+  const listed = releases(await fetchPage(GUS_CPI_LIST))
+  if (listed.length === 0) return null
+  const newest = listed.reduce((a, b) => (b.no > a.no ? b : a))
+  const january = [newest, ...releases(await fetchPage(newest.url))].find(x => x.url.includes(`-w-styczniu-${year}-`))
+  const text = january && (await fetchPage(january.url))
+  if (!text) return null
+  const m = text
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|\s+/g, ' ')
+    .match(/konsumpcyjnych (wzrosły|spadły) o (\d+(?:,\d+)?) ?% w porównaniu z analogicznym miesiącem/)
+  return m ? parseFloat(m[2].replace(',', '.')) * (m[1] === 'spadły' ? -1 : 1) : null
+}
+
+async function fetchGusSdpMonthCpi(year: number, month: number): Promise<number | null> {
   const url = `https://api-sdp.stat.gov.pl/api/variable/variable-data-section?id-zmienna=305&id-przekroj=739&id-rok=${year}&id-okres=${246 + month}&page-size=5000&page=0&lang=en`
   try {
     const response = await fetch(url)
@@ -596,18 +699,22 @@ export async function fetchTradingEconomicsCpi(year: number, month: number): Pro
 // ─── Synchronizacja stopy NBP ─────────────────────────────────────────────────
 // Zwraca pobrane dane — zapisanie do DB należy do wywołującego (index.ts)
 
+// API api.nbp.pl nie udostępnia stóp procentowych — jedynym źródłem są pliki XML (archiwum + bieżąca).
+
 export async function fetchNbpRates(): Promise<Array<{ date: string; rate: number }>> {
-  try {
-    const response = await fetch('https://api.nbp.pl/api/stopy/referencji/?format=json')
-    if (!response.ok) return []
-
-    const data = await response.json() as Array<{ effectiveDate: string; rate: number }>
-    if (!Array.isArray(data)) return []
-
-    return data
-      .filter(e => e.effectiveDate && typeof e.rate === 'number')
-      .map(e => ({ date: e.effectiveDate, rate: e.rate }))
-  } catch {
-    return []
+  const base = 'https://static.nbp.pl/dane/stopy'
+  const [archive, current] = await Promise.all([
+    fetchPage(`${base}/stopy_procentowe_archiwum.xml`),
+    fetchPage(`${base}/stopy_procentowe.xml`),
+  ])
+  const rates = new Map<string, number>()
+  const add = (date?: string, rate?: string) => {
+    if (date && rate) rates.set(date, parseFloat(rate.replace(',', '.')))
   }
+  for (const block of (archive ?? '').split(/<pozycje\s/).slice(1)) {
+    add(block.match(/obowiazuje_od="([\d-]+)"/)?.[1], block.match(/id="ref"\s+oprocentowanie="([\d,]+)"/)?.[1])
+  }
+  const ref = current?.match(/<pozycja\s+id="ref"[^>]*>/)?.[0]
+  add(ref?.match(/obowiazuje_od="([\d-]+)"/)?.[1], ref?.match(/oprocentowanie="([\d,]+)"/)?.[1])
+  return [...rates].map(([date, rate]) => ({ date, rate }))
 }

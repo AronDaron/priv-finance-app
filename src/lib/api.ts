@@ -643,7 +643,12 @@ export async function getActiveAIConfig(): Promise<ActiveAIConfig | null> {
   const models = provider === 'local'
     ? { worker: localModel, manager: managerModel, world: localModel, chat: localModel, advisor: managerModel }
     : { worker: orMain, manager: orManager, world: orMain, chat: orMain, advisor: orManager }
-  return { provider, models, baseUrl: provider === 'local' ? (all.local_ai_url ?? '') : OPENROUTER_BASE_URL }
+  return {
+    provider,
+    models,
+    baseUrl: provider === 'local' ? (all.local_ai_url ?? '') : OPENROUTER_BASE_URL,
+    webSearch: provider === 'local' && all.local_ai_web_search === '1',
+  }
 }
 
 export async function cancelAIRequest(requestId: string): Promise<void> {
@@ -678,7 +683,7 @@ export async function analyzeStock(ticker: string, requestId?: string): Promise<
 
 export async function analyzePortfolio(requestId?: string): Promise<AIReport> {
   if (isElectron()) return window.electronAPI!.ai.analyzePortfolio(requestId)
-  const [allAssets, cash] = await Promise.all([getAssets(), getCashAccounts()])
+  const [allAssets, cash, portfolios] = await Promise.all([getAssets(), getCashAccounts(), getPortfolios()])
   const assets = allAssets.filter(a => a.asset_type !== 'bond')
   const bondAssets = allAssets.filter(a => a.asset_type === 'bond')
   const result = await devApiPost<{ report_text: string; model: string }>(
@@ -686,6 +691,8 @@ export async function analyzePortfolio(requestId?: string): Promise<AIReport> {
       assets: JSON.stringify(assets),
       bondAssets: JSON.stringify(bondAssets),
       cashAccounts: JSON.stringify(cash),
+      portfolios: JSON.stringify(portfolios),
+      marginCache: JSON.stringify(getCachedBondMargins()),
       aiSettings: await getAISettingsPayload(),
     }
   )
@@ -705,6 +712,22 @@ function devNewsCacheAppend(items: NewsItem[]): void {
     const merged = [...fresh, ...existing].slice(0, DEV_NEWS_CACHE_MAX)
     localStorage.setItem(DEV_NEWS_CACHE_KEY, JSON.stringify(merged))
   } catch { /* pomiń */ }
+}
+
+/**
+ * Archiwum newsów trybu dev dla czatu AI — odpowiednik tabeli news_archive w Electronie.
+ * Filtrowanie po słowach kluczowych robi dev-api-plugin tą samą funkcją co dla Electrona (matchNews).
+ */
+function devNewsCacheForAI(): Array<{ title: string; description: string | null; source: string; pub_date: string | null }> {
+  try {
+    const items: NewsItem[] = JSON.parse(localStorage.getItem(DEV_NEWS_CACHE_KEY) ?? '[]')
+    return items.map(n => ({
+      title: n.title,
+      description: n.description ? n.description.slice(0, 200) : null,
+      source: n.source,
+      pub_date: n.pubDate ?? null,
+    }))
+  } catch { return [] }
 }
 
 export function devNewsCacheSearch(ticker: string, limit = 8): string[] {
@@ -748,15 +771,25 @@ export async function analyzeRegionAI(regionId: RegionId, newsHeadlines: string[
 
 export async function chatPortfolio(messages: ChatMessage[], requestId?: string): Promise<string> {
   if (isElectron()) return window.electronAPI!.ai.chat(messages, requestId)
-  const [allAssets, reports, cash] = await Promise.all([getAssets(), getReports(), getCashAccounts()])
-  const stockAssets = allAssets.filter(a => a.asset_type !== 'bond')
-  const bondAssets = allAssets.filter(a => a.asset_type === 'bond')
+  // Komplet danych jak w Electronie — kontekst buduje ten sam portfolioContext.ts po stronie pluginu
+  const [assets, reports, cash, cashTransactions, transactions, portfolios] = await Promise.all([
+    getAssets(), getReports(), getCashAccounts(), getCashTransactions(), getTransactions(), getPortfolios(),
+  ])
+  // Do czatu trafia 10 najnowszych raportów spółek — nie ma sensu wysyłać całej historii
+  const recentReports = reports
+    .filter(r => !r.ticker.startsWith('__'))
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))
+    .slice(0, 10)
   return devApiPost<string>('/ai/chat', {
     messages: JSON.stringify(messages),
-    assets: JSON.stringify(stockAssets),
-    bondAssets: JSON.stringify(bondAssets),
+    assets: JSON.stringify(assets),               // wszystkie, łącznie z obligacjami
+    portfolios: JSON.stringify(portfolios),
+    transactions: JSON.stringify(transactions),
     cashAccounts: JSON.stringify(cash),
-    reports: JSON.stringify(reports),
+    cashTransactions: JSON.stringify(cashTransactions),
+    reports: JSON.stringify(recentReports),
+    newsCache: JSON.stringify(devNewsCacheForAI()),
+    marginCache: JSON.stringify(getCachedBondMargins()),
     aiSettings: await getAISettingsPayload(),
   })
 }
@@ -795,6 +828,8 @@ export async function getBondValues(
     return parseResults(results)
   }
 
+  await refreshDevBondMargins(bondAssets)
+
   // Dev mode: wyślij dane asset do /api/bonds/batch-values
   const results = await devApiPost<Array<{ id: number } & BondValueResult & { error?: string }>>(
     '/bonds/batch-values',
@@ -826,16 +861,8 @@ export async function fetchBondYear1Rate(ticker: string): Promise<number | null>
     return window.electronAPI!.bonds.fetchYear1Rate(t)
   }
 
-  // Dev: sprawdź cache localStorage
-  const cachedRates = lsGet<Record<string, number>>(LS_BOND_RATES, {})
-  const cachedMargins = lsGet<Record<string, number>>(LS_BOND_MARGINS, {})
-
-  // Dla obligacji indeksowanych inflacją potrzebujemy OBIE wartości (stopę + marżę)
-  const needsMargin = /^(COI|EDO|ROS|ROD)/.test(t)
-  if (cachedRates[t] !== undefined && (!needsMargin || cachedMargins[t] !== undefined)) {
-    return cachedRates[t]
-  }
-
+  // Dev: zawsze najpierw źródło; cache localStorage tylko gdy strona MF nie odpowiada
+  const cachedRate = lsGet<Record<string, number>>(LS_BOND_RATES, {})[t] ?? null
   try {
     const result = await devApiPost<{ rate: number | null; margin: number | null }>('/bonds/fetch-rate', { ticker: t })
     if (result.rate !== null) {
@@ -844,10 +871,27 @@ export async function fetchBondYear1Rate(ticker: string): Promise<number | null>
     if (result.margin !== null) {
       lsSet(LS_BOND_MARGINS, { ...lsGet<Record<string, number>>(LS_BOND_MARGINS, {}), [t]: result.margin })
     }
-    return cachedRates[t] ?? result.rate
+    return result.rate ?? cachedRate
   } catch {
-    return cachedRates[t] ?? null
+    return cachedRate
   }
+}
+
+// Dev: raz na sesję odśwież marże posiadanych obligacji (w Electronie robi to start aplikacji)
+const refreshedMargins = new Set<string>()
+
+async function refreshDevBondMargins(bonds: PortfolioAsset[]): Promise<void> {
+  const tickers = [...new Set(bonds.map(b => b.ticker))].filter(t => !refreshedMargins.has(t))
+  await Promise.all(tickers.map(async ticker => {
+    refreshedMargins.add(ticker)
+    const rate = await fetchBondYear1Rate(ticker)
+    if (rate === null) return
+    // 14,5% to stopa kredytu PKO BP wzięta za oprocentowanie obligacji — żadna emisja jej nie miała
+    for (const bond of bonds.filter(b => b.ticker === ticker && b.bond_year1_rate === 14.5)) {
+      bond.bond_year1_rate = rate
+      await updateAsset(bond.id, { bond_year1_rate: rate })
+    }
+  }))
 }
 
 export function getCachedBondMargins(): Record<string, number> {
@@ -890,13 +934,18 @@ export async function analyzeAdvisor(
   if (isElectron()) {
     return window.electronAPI!.advisor.analyze({ exchange, query, tickers, filters, requestId })
   }
-  const portfolioTickers = (await getAssets()).map(a => a.ticker)
+  const [assets, cash, portfolios] = await Promise.all([getAssets(), getCashAccounts(), getPortfolios()])
   const result = await devApiPost<{ report_text: string; model: string }>('/advisor/analyze', {
     exchange,
     query,
     tickers: JSON.stringify(tickers),
     filters: JSON.stringify(filters),
-    portfolioTickers: JSON.stringify(portfolioTickers),
+    portfolioTickers: JSON.stringify(assets.map(a => a.ticker)),
+    // Pełny portfel — Doradca ocenia rekomendacje względem tego, co użytkownik już ma
+    assets: JSON.stringify(assets),
+    portfolios: JSON.stringify(portfolios),
+    cashAccounts: JSON.stringify(cash),
+    marginCache: JSON.stringify(getCachedBondMargins()),
     aiSettings: await getAISettingsPayload(),
   })
   return addReport({
